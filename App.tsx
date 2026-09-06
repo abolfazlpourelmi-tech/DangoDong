@@ -765,6 +765,16 @@ function DongoApp() {
       return 'کد واردشده درست نیست یا منقضی شده.';
     }
     if (lower.includes('rate')) return 'تعداد درخواست‌ها زیاد شد؛ کمی بعد دوباره تلاش کن.';
+    // The SMS hook rejecting the phone-change payload. Reported by a store
+    // reviewer as raw English, because this mapping had no case for it while
+    // AuthGate's did. Says plainly that nothing the reader did is wrong and
+    // that the app keeps working, so the screen is not a dead end.
+    if (lower.includes('hook') || lower.includes('invalid payload')) {
+      return 'ثبت شماره موقتاً از کار افتاده و مشکل از سمت ماست، نه تو. اپ بدون شماره هم کامل کار می‌کند؛ بعداً دوباره امتحان کن.';
+    }
+    if (lower.includes('network') || lower.includes('failed to fetch') || lower.includes('timeout')) {
+      return 'به اینترنت وصل نیستی. اتصالت را چک کن و دوباره امتحان کن.';
+    }
     if (lower.includes('duplicate') || lower.includes('unique')) {
       return 'این شماره قبلاً برای حساب دیگری ثبت شده است.';
     }
