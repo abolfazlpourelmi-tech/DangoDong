@@ -1,3 +1,10 @@
+import {ShareSummary} from './src/components/ShareSummary';
+import {installUrl,inviteCodeFromUrl,summary} from './src/features/sharing';
+import {useReminder} from './src/hooks/useReminder';
+import {Linking} from 'react-native';
+import {light as C, dark, F, usePalette} from './src/theme/tokens';
+import {lightStyles as styles,lightStyles as baseStyles, darkStyles} from './src/theme/styles';
+import {useReducedMotion} from './src/hooks/useReducedMotion';
 import { Estedad_400Regular } from '@expo-google-fonts/estedad/400Regular';
 import { Estedad_500Medium } from '@expo-google-fonts/estedad/500Medium';
 import { Estedad_600SemiBold } from '@expo-google-fonts/estedad/600SemiBold';
@@ -6,6 +13,7 @@ import { Estedad_800ExtraBold } from '@expo-google-fonts/estedad/800ExtraBold';
 import { Estedad_900Black } from '@expo-google-fonts/estedad/900Black';
 import { useFonts } from '@expo-google-fonts/estedad/useFonts';
 import * as Haptics from 'expo-haptics';
+import { randomUUID } from 'expo-crypto';
 import * as Clipboard from 'expo-clipboard';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
@@ -57,7 +65,7 @@ import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-cont
 import {
   allocateByWeight,
   applySettlementPayments,
-  calculateBalances,
+  calculateBalances, ledgerComplete, restorePeople,
   createSettlement,
   isFromLastWeek,
   matchAllocationParticipants,
@@ -67,11 +75,11 @@ import {
   type SettlementPayment,
   type Transfer,
 } from './src/settlement';
-import { identifyUser, startAnalytics, track, trackFailure } from './src/analytics';
+import { startAnalytics, track, trackFailure } from './src/analytics';
 import { AuthGate } from './src/AuthGate';
 import { friendlyError } from './src/errors';
 import { displayablePhone, toIranPhone, toLatinDigits } from './src/phone';
-import { supabase } from './src/supabase';
+import { supabase, isLocalWebPreview } from './src/supabase';
 import {
   type AdDiagnostics,
   type NativeAdContent,
@@ -87,7 +95,7 @@ import {
 import {
   addOnlineGuest,
   completeOnlineStory,
-  createOnlineExpense,
+  saveOnlineExpense,
   createOnlineStory,
   joinOnlineStory,
   loadOnlineStories,
@@ -96,7 +104,7 @@ import {
   updateOnlineMember,
   deleteOnlineStory,
   deleteOnlineGuest,
-  updateOnlineExpense,
+
   deleteOnlineExpense,
   loadStoryMemberCards,
 } from './src/storyRepository';
@@ -162,44 +170,9 @@ const {
   X: XIcon,
 } as Record<string, any>;
 
-const C = {
-  canvas: '#FFF8EF',
-  paper: '#FFFFFF',
-  ink: '#25203A',
-  muted: '#716D7C',
-  faint: '#86818F',
-  line: '#EDE4D9',
-  purple: '#6652D9',
-  purpleDark: '#4936B6',
-  purplePale: '#EEEAFE',
-  coral: '#FF7A6B',
-  coralInk: '#B4564B',   // the coral hue, dark enough to read as text
-  coralPale: '#FFE9E5',
-  mint: '#4FC7A4',
-  mintDark: '#087A5B',
-  mintPale: '#E4F7F0',
-  yellow: '#FFC857',
-  yellowPale: '#FFF2CE',
-  debt: '#C84359',
-  debtInk: '#BC3F53',    // dark enough to read on debtPale
-  debtPale: '#FFE8EC',
-};
-
-const F = {
-  regular: 'Estedad_400Regular',
-  medium: 'Estedad_500Medium',
-  semi: 'Estedad_600SemiBold',
-  bold: 'Estedad_700Bold',
-  extra: 'Estedad_800ExtraBold',
-  black: 'Estedad_900Black',
-};
-
 const AVATAR_COLORS = ['#6652D9', '#FF7A6B', '#4FC7A4', '#F0A83A', '#4E82D8', '#A95AC2'];
 // Prevents Number() overflow and unreadable layouts from pasted digit strings.
 const MAX_AMOUNT_DIGITS = 12;
-const isLocalWebPreview = Platform.OS === 'web'
-  && typeof window !== 'undefined'
-  && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
 const CATEGORIES = [
   { id: 'food' as const, label: 'غذا', Icon: Utensils, color: '#E85F50', bg: C.coralPale },
@@ -262,13 +235,14 @@ function faDigits(value: string) {
  * says where people stop, never what stopped them, and the fallback string
  * is already unique per call site, so it doubles as the label.
  */
-function reportedError(error: unknown, fallback: string) {
-  trackFailure(fallback, error);
+function reportedError(error: unknown, fallback: string, action: string) {
+  trackFailure(action, error);
   return friendlyError(error, fallback);
 }
 
 function AppText({ style, ...props }: TextProps) {
-  return <Text {...props} style={[styles.defaultText, style]} />;
+  const palette=usePalette();
+  return <Text {...props} style={[styles.defaultText,{color:palette.ink},style]} />;
 }
 
 /**
@@ -383,23 +357,34 @@ function CategoryBadge({ category, size = 48 }: { category?: ExpenseCategory; si
   );
 }
 
-/**
- * Fires once when a sheet closes without having committed anything.
- *
- * Every existing event records a success, which is why the database could say
- * 17 outings never got an expense but nothing could say how many people opened
- * the expense sheet, looked at it, and backed out. That difference is the
- * whole question.
- */
-function useAbandonTracker(sheet: string, open: boolean, committed: { current: Record<string, boolean> }) {
-  const wasOpen = useRef(false);
+function useSheetMetrics(sheet: 'expense'|'story'|'member'|'join'|'edit', open: boolean,
+  committed: {current: Record<string,boolean>}, params: Record<string,number> = {}) {
+  const active = useRef('');
   useEffect(() => {
-    if (wasOpen.current && !open && !committed.current[sheet]) track('sheet_abandoned', { sheet });
-    wasOpen.current = open;
-  }, [open, sheet, committed]);
+    if (open && !active.current) {
+      committed.current[sheet] = false;
+      active.current = 'f' + Math.random().toString(36).slice(2, 8).padEnd(6,'x') + Math.random().toString(36).slice(2,8).padEnd(6,'x');
+      track('sheet_opened', {sheet,flow:active.current,...params});
+      if (sheet === 'story') track('story_creation_started');
+    } else if (!open && active.current) {
+      const flow=active.current;
+      active.current='';
+      if (!committed.current[sheet]) track('sheet_abandoned',{sheet,flow});
+      track('sheet_result',{sheet,flow,outcome:committed.current[sheet]?'committed':'cancelled'});
+    }
+  },[open,sheet]);
 }
 
 function DongoApp() {
+  const C=usePalette();
+  const styles=C===dark ? darkStyles : baseStyles;
+  const reduceMotion=useReducedMotion();
+  const {width:screenWidth,fontScale}=useWindowDimensions();
+  const compact=screenWidth<365 || fontScale>1.2;
+  const [example,setExample]=useState(false);
+  const [detailsOpen,setDetailsOpen]=useState(false);
+  const companionsRef=useRef<Array<TextInput|null>>([]);
+
   const insets = useSafeAreaInsets();
   const { keyboardVisible, keyboardInset, windowHeight } = useKeyboardInset();
   // One creative for the session, rendered on whichever screen is in front.
@@ -505,6 +490,8 @@ function DongoApp() {
   // announced with the same green tick that means "done".
   const [toastTone, setToastTone] = useState<'ok' | 'error'>('ok');
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [sharing,setSharing]=useState(false);
+  const paymentKey=useRef('');
   const [pendingTransfer, setPendingTransfer] = useState<Transfer | null>(null);
   const [accountName, setAccountName] = useState('');
   const [accountCardNumber, setAccountCardNumber] = useState('');
@@ -530,6 +517,8 @@ function DongoApp() {
   // nothing in it, and saving that form deletes the card number that is really
   // still on the server. So a failed read gets its own screen.
   const [accountLoadFailed, setAccountLoadFailed] = useState(false);
+  const cardRequest = useRef(0);
+  const [cardsStory, setCardsStory] = useState('');
   const [memberCards, setMemberCards] = useState<Record<string, string>>({});
   // Absent cards and unread cards look identical in the map, and telling
   // somebody "he has not registered a card" sends them chasing the wrong person.
@@ -545,8 +534,15 @@ function DongoApp() {
   const [adInfo, setAdInfo] = useState<AdDiagnostics | null>(null);
   const lastBackPressAt = useRef(0);
 
+  const expenseRequest = useRef('');
+  const pendingWrite = useRef(false);
+  const storyDraftId = useRef('');
+  const pendingOpen = useRef('');
+  const syncSeq = useRef(0);
+  const complete = ledgerComplete(members, expenses, payments) && !storiesError;
   const balances = useMemo(() => applySettlementPayments(calculateBalances(members, expenses), payments), [members, expenses, payments]);
   const transfers = useMemo(() => createSettlement(balances), [balances]);
+  const reminder=useReminder(storyId,complete && !transfers.length,showToast);
   const exactSettlement = balances.filter((balance) => balance.amount !== 0).length <= 12;
   const total = expenses.reduce((sum, expense) => sum + expense.amount, 0);
   const currentMember = members.find((member) => member.isMe) ?? members[0];
@@ -556,7 +552,7 @@ function DongoApp() {
     const count = Math.max(1, member.shareUnits ?? 1);
     const names = member.householdMembers?.filter(Boolean) ?? [];
     return Array.from({ length: count }, (_, index) => ({
-      id: `${member.id}::${index}`,
+      id: member.personIds?.[index] ?? `${member.id}::${index}`,
       memberId: member.id,
       name: names[index] || (count === 1 ? (member.isMe ? 'من' : member.name) : `نفر ${faNumber.format(index + 1)}`),
       accountName: member.isMe ? 'حساب من' : member.name,
@@ -564,6 +560,9 @@ function DongoApp() {
   }), [members]);
   const selectedShareUnits = selectedPersonIds.length;
   const totalShareUnits = members.reduce((sum, member) => sum + Math.max(1, member.shareUnits ?? 1), 0);
+  const equalAmounts = useMemo(() => new Map(allocateByWeight(numericAmount,
+    expensePeople.filter(p=>selectedPersonIds.includes(p.id)).map(p=>({memberId:p.id,weight:1})))
+    .map(a=>[a.memberId,a.amount])), [numericAmount,expensePeople,selectedPersonIds]);
   const sharePreview = selectedShareUnits ? Math.ceil(numericAmount / selectedShareUnits) : 0;
   const enteredShareTotal = expensePeople.reduce((sum, person) => sum + Number(shareInputs[person.id] || 0), 0);
   const hasValidShares = splitMode === 'equal'
@@ -590,6 +589,7 @@ function DongoApp() {
   const storyCompleted = activeStory?.status === 'completed';
   const canManageGuests = Boolean(activeStory?.ownerId && activeStory.ownerId === currentMember?.userId);
   const notificationItems = useMemo<AccountNotification[]>(() => stories.flatMap((story) => {
+    if (!ledgerComplete(story.members,story.expenses,story.payments)) return [];
     const storyBalances = applySettlementPayments(
       calculateBalances(story.members, story.expenses),
       story.payments ?? [],
@@ -616,6 +616,11 @@ function DongoApp() {
   const filteredTotal = filteredExpenses.reduce((sum, expense) => sum + expense.amount, 0);
 
   function hydrateActiveStory(story: Story) {
+    if (activeStoryIdRef.current && activeStoryIdRef.current!==story.id) {
+      setPendingTransfer(null);setSharing(false);setExpenseModal(false);expenseModalRef.current=false;
+      setExpenseDetailsModal(false);setEditingExpense(null);setSelectedExpense(null);
+    }
+    activeStoryIdRef.current = story.id;
     setStoryId(story.id);
     setStoryName(story.name);
     setStoryTemplate(story.template);
@@ -625,7 +630,7 @@ function DongoApp() {
     const me = story.members.find((member) => member.isMe) ?? story.members[0];
     const people = story.members.flatMap((member) => Array.from(
       { length: Math.max(1, member.shareUnits ?? 1) },
-      (_, index) => `${member.id}::${index}`,
+      (_, index) => member.personIds?.[index] ?? `${member.id}::${index}`,
     ));
     // Every realtime change in the story runs this, and around a restaurant
     // table somebody else is adding an expense while you are still filling
@@ -644,15 +649,20 @@ function DongoApp() {
   }
 
   async function syncFromCloud(preferredStoryId?: string, openStory = false) {
+    if (openStory && preferredStoryId) pendingOpen.current = preferredStoryId;
+    const seq = ++syncSeq.current;
     setStoriesLoading(true);
-    setStoriesError('');
     try {
       const onlineStories = await loadOnlineStories();
+      if (seq !== syncSeq.current) return;
+      setStoriesError('');
       setStories(onlineStories);
-      const targetId = preferredStoryId ?? activeStoryIdRef.current;
+      const requested = pendingOpen.current;
+      pendingOpen.current = '';
+      const targetId = requested || preferredStoryId || activeStoryIdRef.current;
       const target = onlineStories.find((story) => story.id === targetId);
       if (target) hydrateActiveStory(target);
-      if (openStory && target) {
+      if (requested && target) {
         setStoriesHome(false);
         setTab('home');
       } else if (!target && onlineStories.length > 0) {
@@ -666,17 +676,19 @@ function DongoApp() {
         setExpenses([]);
         setPayments([]);
       }
+      return target;
     } catch (error) {
-      const message = reportedError(error, 'همگام‌سازی ماجراها ناموفق بود');
+      if (seq !== syncSeq.current) return;
+      const message = reportedError(error, 'همگام‌سازی ماجراها ناموفق بود', 'sync');
       setStoriesError(message);
       showError(message);
     } finally {
-      setStoriesLoading(false);
+      if (seq === syncSeq.current) setStoriesLoading(false);
     }
   }
 
   async function loadAccount() {
-    if (!supabase) return;
+    if (!supabase) { setAccountLoading(false); return; }
     setAccountLoading(true);
     setAccountError('');
     setAccountLoadFailed(false);
@@ -688,7 +700,7 @@ function DongoApp() {
       return;
     }
     // One person on two devices should read as one person, not two.
-    identifyUser(user.id);
+
     const [{ data: profile, error: profileError }, { data: paymentMethod, error: paymentError }] = await Promise.all([
       supabase.from('profiles').select('full_name, phone').eq('id', user.id).maybeSingle(),
       supabase.from('payment_methods').select('card_number').eq('user_id', user.id).maybeSingle(),
@@ -778,7 +790,7 @@ function DongoApp() {
     if (lower.includes('duplicate') || lower.includes('unique')) {
       return 'این شماره قبلاً برای حساب دیگری ثبت شده است.';
     }
-    return message;
+    return 'درخواست انجام نشد. کمی بعد دوباره تلاش کن.';
   }
 
   async function startPhoneLink() {
@@ -867,7 +879,7 @@ function DongoApp() {
     if (error) showToast('خروج از حساب انجام نشد؛ دوباره تلاش کن.');
     else {
       track('signed_out');
-      identifyUser(null);
+
     }
   }
 
@@ -879,10 +891,11 @@ function DongoApp() {
     expenseModalRef.current = expenseModal;
   }, [expenseModal]);
 
-  useAbandonTracker('expense', expenseModal, sheetCommitted);
-  useAbandonTracker('story', storyModal, sheetCommitted);
-  useAbandonTracker('member', memberModal, sheetCommitted);
-  useAbandonTracker('join', joinModal, sheetCommitted);
+  useSheetMetrics('expense', expenseModal && !editingExpense, sheetCommitted, {members: members.length});
+  useSheetMetrics('edit', expenseModal && !!editingExpense, sheetCommitted);
+  useSheetMetrics('story', storyModal, sheetCommitted, {stories:stories.length});
+  useSheetMetrics('member', memberModal, sheetCommitted);
+  useSheetMetrics('join', joinModal, sheetCommitted);
 
   /**
    * A reason shown for a moment is somebody typing; a reason still on screen
@@ -890,7 +903,7 @@ function DongoApp() {
    */
   useEffect(() => {
     if (!expenseModal || isExpenseValid || !expenseBlockReason) return;
-    const timer = setTimeout(() => track('flow_blocked', { where: 'expense', reason: expenseBlockReason }), 4000);
+    const timer = setTimeout(() => track('flow_blocked', { where: 'expense', reason: !numericAmount ? 'amount_missing' : !payerId ? 'payer_missing' : splitMode === 'equal' ? 'participants_missing' : 'share_total_mismatch' }), 4000);
     return () => clearTimeout(timer);
   }, [expenseModal, isExpenseValid, expenseBlockReason]);
 
@@ -906,10 +919,11 @@ function DongoApp() {
   useEffect(() => {
     // Reset on the way out so the next visit is reported again, but never
     // report the same picture twice within one visit.
-    if (tab !== 'settlement' || storiesHome || !storyId) { lastSettlementReport.current = ''; return; }
-    if (!memberCardsLoaded) return;
+    if (!complete || tab !== 'settlement' || storiesHome || !storyId) { lastSettlementReport.current = ''; return; }
+    if (!memberCardsLoaded || cardsStory !== storyId) return;
     const payload = {
       transfers: transfers.length,
+      cards_failed: memberCardsFailed,
       missing_cards: transfers.filter((transfer) => !memberCards[transfer.toId]).length,
       guest_targets: transfers.filter((transfer) => memberById(transfer.toId)?.kind === 'guest').length,
       my_card: Boolean(savedCardNumber.trim()),
@@ -918,7 +932,7 @@ function DongoApp() {
     if (lastSettlementReport.current === key) return;
     lastSettlementReport.current = key;
     track('settlement_viewed', payload);
-  }, [tab, storiesHome, storyId, memberCardsLoaded, transfers.length, memberCards, savedCardNumber]);
+  }, [tab, storiesHome, storyId, cardsStory, memberCardsLoaded, memberCardsFailed, transfers, memberCards, savedCardNumber, complete]);
 
   useEffect(() => {
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -934,6 +948,18 @@ function DongoApp() {
   }, []);
 
   useEffect(() => { void loadAccount(); }, []);
+  useEffect(()=>{
+    let active=true;
+    function open(url:string|null) {
+      const code=inviteCodeFromUrl(url??'');
+      if(!code || !active)return;
+      openJoinModal();
+      setJoinCode(code);
+    }
+    void Linking.getInitialURL().then(open).catch(()=>{});
+    const sub=Linking.addEventListener('url',event=>open(event.url));
+    return ()=>{active=false;sub.remove()};
+  },[]);
 
   // Which screens get used, and whether people are browsing the story list or
   // sitting inside a story.
@@ -942,22 +968,30 @@ function DongoApp() {
   }, [tab, storiesHome]);
 
   async function refreshMemberCards(targetStoryId = storyId) {
+    if (tab !== 'settlement' || storiesHome || !targetStoryId) return;
+    const seq = ++cardRequest.current;
+    setCardsStory(targetStoryId);
+    setMemberCards({});
+    setMemberCardsFailed(false);
     if (isLocalWebPreview) {
-      setMemberCards(Object.fromEntries(members.map((member) => [member.id, '6219861012345678'])));
+      setMemberCards({});
       setMemberCardsLoaded(true);
       return;
     }
     if (!targetStoryId) return;
     setMemberCardsLoaded(false);
     try {
-      setMemberCards(await loadStoryMemberCards(targetStoryId));
+      const cards = await loadStoryMemberCards(targetStoryId);
+      if (seq !== cardRequest.current) return;
+      setMemberCards(cards);
       setMemberCardsFailed(false);
     } catch {
+      if (seq !== cardRequest.current) return;
       // Card numbers are a convenience; settling still works without them.
       setMemberCards({});
       setMemberCardsFailed(true);
     } finally {
-      setMemberCardsLoaded(true);
+      if (seq === cardRequest.current) setMemberCardsLoaded(true);
     }
   }
 
@@ -967,6 +1001,12 @@ function DongoApp() {
     if (tab !== 'settlement' || storiesHome) return;
     setAccountError('');
     void refreshMemberCards();
+    return () => {
+      cardRequest.current++;
+      setMemberCardsLoaded(false);
+      setMemberCards({});
+      setCardsStory('');
+    };
   }, [tab, storiesHome, storyId, payments.length]);
 
   useEffect(() => () => {
@@ -1068,7 +1108,7 @@ function DongoApp() {
   }, [storyId, storyName, storyTemplate, members, expenses, payments]);
 
   if (!fontsLoaded) {
-    return <View style={styles.loading}><StatusBar style="dark" /></View>;
+    return <View style={styles.loading}><StatusBar style="auto" /></View>;
   }
 
   /** The auth user behind the member card marked "me" in this story. */
@@ -1090,8 +1130,14 @@ function DongoApp() {
    * account with the participating person names in the label, so the people are
    * recoverable; a member's total is then spread over its own people.
    */
-  function openExpenseEditor(expense: Expense) {
-    if (!canEditExpense(expense)) return;
+  function openExpenseEditor(expense: Expense, duplicate=false) {
+    if (storyCompleted || (!duplicate && !canEditExpense(expense))) return;
+    expenseRequest.current = randomUUID();
+    const restored = expense.people ? restorePeople(expense.people,expensePeople) : null;
+    if (expense.people && !restored) {
+      showError('اعضای این خرج تغییر کرده‌اند. برای حفظ سهم‌ها، ویرایش متوقف شد.');
+      return;
+    }
     const chosenIds: string[] = [];
     const nextShares: Record<string, string> = {};
     const nextItems: Record<string, string> = {};
@@ -1112,15 +1158,16 @@ function DongoApp() {
     // An equal split only ever differs by the rounding remainder.
     const looksEqual = amounts.length > 0 && Math.max(...amounts) - Math.min(...amounts) <= 1;
 
-    setEditingExpense(expense);
+    setEditingExpense(duplicate?null:expense);
+    setDetailsOpen(true);
     setTitle(expense.title);
     setAmount(String(Math.round(expense.amount)));
     setCategory(expense.category ?? 'food');
     setPayerId(expense.payerId);
-    setSelectedPersonIds(chosenIds);
-    setShareInputs(nextShares);
-    setItemLabels(nextItems);
-    setSplitMode(Object.keys(nextItems).length ? 'itemized' : looksEqual ? 'equal' : 'custom');
+    setSelectedPersonIds(restored?.chosen ?? chosenIds);
+    setShareInputs(restored?.shares ?? nextShares);
+    setItemLabels(restored?.items ?? nextItems);
+    setSplitMode(expense.splitMode ?? (Object.keys(nextItems).length ? 'itemized' : looksEqual ? 'equal' : 'custom'));
     setSplitOptionsOpen(false);
     setExpenseDetailsModal(false);
     setExpenseModal(true);
@@ -1145,7 +1192,7 @@ function DongoApp() {
       showToast('خرج حذف شد و دونگ‌ها دوباره محاسبه شدند');
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (error) {
-      showError(reportedError(error, 'حذف خرج ناموفق بود'));
+      showError(reportedError(error, 'حذف خرج ناموفق بود', 'expense_delete'));
     } finally {
       setCloudBusy(false);
     }
@@ -1163,20 +1210,22 @@ function DongoApp() {
       return;
     }
     setEditingExpense(null);
+    expenseRequest.current = randomUUID();
+    if (!expenses.length) track('first_expense_started');
+    setDetailsOpen(false);
     setTitle('غذا');
     setAmount('');
     setCategory('food');
     setPayerId(currentMember?.id ?? members[0]?.id ?? '');
     setSelectedPersonIds(members.flatMap((member) => Array.from(
       { length: Math.max(1, member.shareUnits ?? 1) },
-      (_, index) => `${member.id}::${index}`,
+      (_, index) => member.personIds?.[index] ?? `${member.id}::${index}`,
     )));
     setSplitMode('equal');
     setSplitOptionsOpen(false);
     setShareInputs({});
     setItemLabels({});
     sheetCommitted.current.expense = false;
-    track('sheet_opened', { sheet: 'expense', members: members.length });
     setExpenseModal(true);
   }
 
@@ -1214,6 +1263,7 @@ function DongoApp() {
   }
 
   function resetStoryDraft() {
+    storyDraftId.current = "";
     setNewStoryName('');
     setNewCompanions([]);
     setOwnerSubNames([]);
@@ -1279,51 +1329,47 @@ function DongoApp() {
       return;
     }
 
+    if (pendingWrite.current) return;
+    pendingWrite.current = true;
     setCloudBusy(true);
     try {
-      const ownerName = accountName.trim() || 'من';
-      const nextStoryId = await createOnlineStory(name, newStoryTemplate, ownerUnits, [ownerName, ...cleanFamilyNames]);
-      // The story exists from here on, so a companion that fails to save is
-      // reported by name instead of throwing the whole creation away.
-      const failed: string[] = [];
-      for (const companion of companions) {
-        try {
-          await addOnlineGuest(nextStoryId, companion.name, 1 + companion.subs.length, [companion.name, ...companion.subs]);
-        } catch {
-          failed.push(companion.name);
-        }
-      }
+      if (!storyDraftId.current) storyDraftId.current = randomUUID();
+      const nextStoryId = await createOnlineStory(
+        storyDraftId.current, name, newStoryTemplate, [accountName.trim() || 'من', ...cleanFamilyNames],
+        companions.map(person => [person.name, ...person.subs]),
+      );
       await syncFromCloud(nextStoryId, true);
       setStoryModal(false);
       setStorySwitcher(false);
       resetStoryDraft();
       sheetCommitted.current.story = true;
+      if (stories.filter(st=>st.ownerId===currentUserId).length===1) track('second_story_created');
       track('story_created', {
         template: newStoryTemplate,
         members: companions.length + 1,
         split: splitByFamily ? 'family' : 'person',
-        partial: failed.length > 0,
+        partial: false,
       });
-      showToast(failed.length
-        ? `ماجرا ساخته شد، ولی ${failed.join('، ')} اضافه نشد؛ از «افزودن نفر» دوباره امتحان کن.`
-        : 'ماجرای آنلاین جدیدت آماده‌ست');
+      showToast('ماجرای آنلاین جدیدت آماده‌ست');
     } catch (error) {
-      showError(reportedError(error, 'ساخت ماجرا ناموفق بود'));
+      showError(reportedError(error, 'ساخت ماجرا ناموفق بود', 'story_create'));
     } finally {
+      pendingWrite.current = false;
       setCloudBusy(false);
     }
   }
 
   function openNewStory() {
     resetStoryDraft();
+    setNewStoryName('شام دوستانه');
     setNewStoryTemplate('restaurant');
     setStorySwitcher(false);
     sheetCommitted.current.story = false;
-    track('sheet_opened', { sheet: 'story', stories: stories.length });
     setStoryModal(true);
   }
 
   function switchStory(story: Story) {
+    pendingOpen.current = '';
     hydrateActiveStory(story);
     // A filter left over from the previous story silently hides expenses here.
     setExpenseFilter('all');
@@ -1354,7 +1400,7 @@ function DongoApp() {
       showToast(`ماجرای «${storyName}» با موفقیت تمام شد`);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (error) {
-      showError(reportedError(error, 'اتمام ماجرا ناموفق بود'));
+      showError(reportedError(error, 'اتمام ماجرا ناموفق بود', 'story_finish'));
     } finally {
       setCloudBusy(false);
     }
@@ -1432,9 +1478,12 @@ function DongoApp() {
   }
 
   async function markTransferPaid(transfer: Transfer) {
-    if (!storyId || cloudBusy) return;
+    if (!storyId || cloudBusy || pendingWrite.current) return;
+    if (!complete || (transfer.reverses ? payments.some(p=>p.reverses===transfer.reverses) : !transfers.some(t=>t.amount===transfer.amount && t.fromId===transfer.fromId && t.toId===transfer.toId))) {
+      setPendingTransfer(null); showError('مانده‌ها عوض شده‌اند. دوباره بررسی کن.'); return;
+    }
     if (isLocalWebPreview) {
-      const payment: SettlementPayment = { id: `local-payment-${Date.now()}`, createdAt: new Date().toISOString(), fromId: transfer.fromId, toId: transfer.toId, amount: transfer.amount };
+      const payment: SettlementPayment = { enteredBy:currentUserId, reverses:transfer.reverses,id: `local-payment-${Date.now()}`, createdAt: new Date().toISOString(), fromId: transfer.fromId, toId: transfer.toId, amount: transfer.amount };
       setPayments((current) => [...current, payment]);
       setStories((current) => current.map((story) => (story.id === storyId
         ? { ...story, payments: [...(story.payments ?? []), payment] }
@@ -1445,17 +1494,21 @@ function DongoApp() {
     }
     setCloudBusy(true);
     try {
-      await recordOnlinePayment(storyId, transfer);
+      pendingWrite.current=true;
+      await recordOnlinePayment(storyId, transfer,paymentKey.current);
       // The settlement screen is the end of the funnel; this is the step that
       // says whether people actually finish paying each other back.
-      track('transfer_marked_paid');
-      await syncFromCloud(storyId);
+      track(transfer.reverses?'payment_corrected':'transfer_marked_paid');
+      const updated=await syncFromCloud(storyId);
+      if(!transfer.reverses && updated && ledgerComplete(updated.members,updated.expenses,updated.payments) &&
+        applySettlementPayments(calculateBalances(updated.members,updated.expenses),updated.payments).every(b=>!b.amount)) track('settlement_completed');
       setPendingTransfer(null);
-      showToast('پرداخت آنلاین ثبت شد و مانده‌حساب‌ها به‌روز شدند');
+      showToast(transfer.reverses?'اصلاح در تاریخچه ثبت شد.':'پرداخت ثبت شد. پولی از داخل اپ جابه‌جا نشد.');
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (error) {
-      showError(reportedError(error, 'ثبت پرداخت ناموفق بود'));
+      showError(reportedError(error, 'ثبت پرداخت ناموفق بود', 'payment'));
     } finally {
+      pendingWrite.current=false;
       setCloudBusy(false);
     }
   }
@@ -1467,45 +1520,24 @@ function DongoApp() {
 
   async function addExpense() {
     if (!isExpenseValid || !storyId || cloudBusy) return;
-    const allocations = splitMode === 'equal'
-      ? (() => {
-          const perPerson = allocateByWeight(numericAmount, expensePeople
-            .filter((person) => selectedPersonIds.includes(person.id))
-            .map((person) => ({ memberId: person.id, weight: 1 })));
-          return members.flatMap((member) => {
-            const people = perPerson.filter((allocation) => allocation.memberId.startsWith(`${member.id}::`));
-            if (!people.length) return [];
-            return [{
-              memberId: member.id,
-              amount: people.reduce((sum, person) => sum + person.amount, 0),
-              label: people.map((person) => expensePeople.find((item) => item.id === person.memberId)?.name).filter(Boolean).join('، '),
-            }];
-          });
-        })()
-      : members.flatMap((member) => {
-          const people = expensePeople
-            .filter((person) => person.memberId === member.id)
-            .map((person) => ({
-              ...person,
-              amount: Number(shareInputs[person.id] || 0),
-              item: itemLabels[person.id]?.trim(),
-            }))
-            .filter((person) => person.amount > 0);
-          if (!people.length) return [];
-          return [{
-            memberId: member.id,
-            amount: people.reduce((sum, person) => sum + person.amount, 0),
-            label: people.map((person) => splitMode === 'itemized' && person.item
-              ? `${person.name}: ${person.item}`
-              : person.name).join('، '),
-          }];
-        });
+    if (pendingWrite.current || storyCompleted) return;
+    const people = expensePeople.map(p => ({
+      id:p.id, memberId:p.memberId,
+      amount:splitMode==='equal' ? (equalAmounts.get(p.id) ?? 0) : Number(shareInputs[p.id] || 0),
+      item:splitMode==='itemized' ? itemLabels[p.id]?.trim() : undefined,
+    })).filter(p => splitMode==='equal' ? selectedPersonIds.includes(p.id) : p.amount>0);
+    const allocations = members.flatMap(member => {
+      const shares=people.filter(p=>p.memberId===member.id);
+      if (!shares.length) return [];
+      return [{ memberId:member.id, amount:shares.reduce((a,p)=>a+p.amount,0),
+        label:shares.map(p=> (expensePeople.find(x=>x.id===p.id)?.name ?? member.name)+(p.item?'‌: '+p.item:'')).join('، ') }];
+    });
     const nextExpense: Expense = {
       id: '',
       title: title.trim() || categoryInfo(category).label,
       amount: Math.round(numericAmount),
       payerId,
-      allocations,
+      allocations, people, splitMode,
       createdAt: 'همین حالا',
       category,
       participantPersonCount: splitMode === 'equal'
@@ -1527,11 +1559,12 @@ function DongoApp() {
     }
     setCloudBusy(true);
     try {
+      pendingWrite.current = true;
+      await saveOnlineExpense(storyId,nextExpense,expenseRequest.current,editingExpense);
       if (editingExpense) {
-        await updateOnlineExpense(editingExpense.id, nextExpense);
         // No titles and no amounts: how people split is the useful part, and
         // what they spent is nobody else's business.
-        sheetCommitted.current.expense = true;
+        sheetCommitted.current.edit = true;
         track('expense_edited', { category, split: splitMode, people: nextExpense.participantPersonCount ?? 0 });
         await syncFromCloud(storyId);
         setEditingExpense(null);
@@ -1541,18 +1574,19 @@ function DongoApp() {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         return;
       }
-      await createOnlineExpense(storyId, nextExpense);
+      if (!expenses.length) track('first_expense_added');
       sheetCommitted.current.expense = true;
       track('expense_added', { category, split: splitMode, people: nextExpense.participantPersonCount ?? 0 });
       await syncFromCloud(storyId);
       setExpenseModal(false);
       setTab('home');
-      showToast('هزینه آنلاین ثبت شد و برای همه اعضا به‌روز شد');
+      showToast('خرج ثبت شد');
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      void showExpenseInterstitial();
+      if (expenses.length > 0) void showExpenseInterstitial();
     } catch (error) {
-      showError(reportedError(error, 'ثبت خرج ناموفق بود'));
+      showError(reportedError(error, 'ثبت خرج ناموفق بود', 'expense_save'));
     } finally {
+      pendingWrite.current=false;
       setCloudBusy(false);
     }
   }
@@ -1596,7 +1630,7 @@ function DongoApp() {
       setMemberModal(false);
       showToast(`${name} به‌عنوان عضو بدون اپ اضافه شد`);
     } catch (error) {
-      showError(reportedError(error, 'افزودن عضو ناموفق بود'));
+      showError(reportedError(error, 'افزودن عضو ناموفق بود', 'member_add'));
     } finally {
       setCloudBusy(false);
     }
@@ -1619,7 +1653,6 @@ function DongoApp() {
     setNewMemberFamilyOpen(false);
     setMemberMode(canManageGuests ? 'guest' : 'invite');
     sheetCommitted.current.member = false;
-    track('sheet_opened', { sheet: 'member' });
     setMemberModal(true);
   }
 
@@ -1677,7 +1710,7 @@ function DongoApp() {
       setEditingMember(null);
       showToast('اطلاعات عضو ویرایش شد');
     } catch (error) {
-      showError(reportedError(error, 'ویرایش عضو ناموفق بود'));
+      showError(reportedError(error, 'ویرایش عضو ناموفق بود', 'member_edit'));
     } finally {
       setCloudBusy(false);
     }
@@ -1702,7 +1735,7 @@ function DongoApp() {
       showToast(`${member.name} از این ماجرا حذف شد`);
     } catch (error) {
       setDeleteMemberTarget(null);
-      showError(reportedError(error, 'حذف این نفر ناموفق بود'));
+      showError(reportedError(error, 'حذف این نفر ناموفق بود', 'member_delete'));
     } finally {
       setCloudBusy(false);
     }
@@ -1740,7 +1773,7 @@ function DongoApp() {
       setTab('home');
       showToast(`ماجرای «${deletedName}» حذف شد`);
     } catch (error) {
-      showError(reportedError(error, 'حذف ماجرا ناموفق بود'));
+      showError(reportedError(error, 'حذف ماجرا ناموفق بود', 'story_delete'));
     } finally {
       setCloudBusy(false);
     }
@@ -1752,7 +1785,6 @@ function DongoApp() {
     setJoinHouseholdNameInputs([]);
     setJoinFamilyOpen(false);
     sheetCommitted.current.join = false;
-    track('sheet_opened', { sheet: 'join' });
     setJoinModal(true);
   }
 
@@ -1774,7 +1806,7 @@ function DongoApp() {
       setJoinModal(false);
       showToast('با موفقیت به ماجرا پیوستی');
     } catch (error) {
-      showError(reportedError(error, 'کد دعوت معتبر نیست'));
+      showError(reportedError(error, 'کد دعوت معتبر نیست', 'join'));
     } finally {
       setCloudBusy(false);
     }
@@ -1798,8 +1830,13 @@ function DongoApp() {
   async function shareInviteCode() {
     if (!activeStory?.inviteCode) return;
     sheetCommitted.current.member = true;
-    track('invite_shared');
-    await Share.share({ message: `برای پیوستن به ماجرای «${activeStory.name}» در دنگودونگ، این کد را وارد کن: ${activeStory.inviteCode}` });
+    const code=activeStory.inviteCode;
+    const message=`دعوت به گروه دنگودونگ\nکد ورود: ${code}\ndongodong://join/${encodeURIComponent(code)}\nدریافت برنامه: ${installUrl}`;
+    try {
+      if(Platform.OS==='web'){await Clipboard.setStringAsync(message);showToast('دعوت کپی شد');return;}
+      const result=await Share.share({message});
+      if(result.action!==Share.dismissedAction)track('invite_shared');
+    } catch {showError('ارسال انجام نشد. کد دعوت رو کپی کن.');}
   }
 
   function renderExpense(expense: Expense) {
@@ -1848,18 +1885,18 @@ function DongoApp() {
             : `${faNumber.format(peopleCount)} نفر در ${faNumber.format(story.members.length)} حساب · ${faNumber.format(story.expenses.length)} خرج`}</AppText>
           <AppText style={styles.dashboardStoryTotal}>{formatMoney(storyTotal)}</AppText>
         </View>
-        <ChevronLeft size={20} color={completed ? C.faint : C.purple} />
+        <ChevronLeft size={20} color={completed ? C.faint : C.purpleDark} />
       </Pressable>
     );
   }
 
   function renderFamilyInfoModal() {
     return (
-      <Modal visible={familyInfoModal} animationType="fade" transparent onRequestClose={() => setFamilyInfoModal(false)}>
+      <Modal visible={familyInfoModal} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setFamilyInfoModal(false)}>
         {familyInfoModal && (
         <View style={[styles.centeredBackdrop, { paddingBottom: 22 + bottomInset }]}>
           <View style={styles.finishDialog} accessibilityViewIsModal>
-            <View style={styles.dialogIcon}><Users size={26} color={C.purple} /></View>
+            <View style={styles.dialogIcon}><Users size={26} color={C.purpleDark} /></View>
             <AppText style={styles.dialogTitle}>وقتی خانواده را ثبت می‌کنی چه می‌شود؟</AppText>
 
             <View style={styles.familyInfoRow}>
@@ -1893,18 +1930,21 @@ function DongoApp() {
     if (storyStep === 1) {
       return (
         <>
-          <AppText style={styles.formLabel}>اسم این ماجرا چیه؟</AppText>
-          <AppText style={styles.storyNameHelper}>اسم همان شام، سفر یا خریدی که می‌خواهی خرجش را با بقیه حساب کنی.</AppText>
-          <TextInput style={styles.formInput} value={newStoryName} onChangeText={setNewStoryName} placeholder="مثلاً شام جمعه" placeholderTextColor={C.faint} textAlign="right" autoFocus />
+          <AppText style={styles.formLabel}>اسم گروه یا دورهمی</AppText>
+          <AppText style={styles.storyNameHelper}>می‌تونی اسم پیشنهادی رو تغییر بدی.</AppText>
+          <TextInput style={styles.formInput} value={newStoryName} onChangeText={setNewStoryName} accessibilityLabel="نام گروه" selectTextOnFocus returnKeyType="next" onSubmitEditing={goToPeopleStep} placeholder="مثلاً شام جمعه" placeholderTextColor={C.faint} textAlign="right" autoFocus />
 
-          <AppText style={styles.formLabel}>چه جور ماجراییه؟</AppText>
+          <AppText style={styles.formLabel}>برای چه کاری؟</AppText>
           <View style={styles.storyTemplateGrid}>
             {STORY_TEMPLATES.map((template) => {
               const active = newStoryTemplate === template.id;
-              return <Pressable key={template.id} accessibilityRole="radio" accessibilityState={{ selected: active }} onPress={() => setNewStoryTemplate(template.id)} style={[styles.storyTemplate, active && styles.storyTemplateActive]}><AppText style={styles.storyTemplateEmoji}>{template.emoji}</AppText><AppText style={[styles.storyTemplateText, active && styles.storyTemplateTextActive]}>{template.label}</AppText>{active && <View style={styles.storyTemplateCheck}><Check size={11} color="#FFFFFF" /></View>}</Pressable>;
+              return <Pressable key={template.id} accessibilityRole="radio" accessibilityState={{ selected: active }} onPress={() => {
+                if (!newStoryName.trim() || newStoryName==='شام دوستانه' || STORY_TEMPLATES.some(t=>t.label===newStoryName)) setNewStoryName(template.label);
+                setNewStoryTemplate(template.id);
+              }} style={[styles.storyTemplate, active && styles.storyTemplateActive]}><AppText style={styles.storyTemplateEmoji}>{template.emoji}</AppText><AppText style={[styles.storyTemplateText, active && styles.storyTemplateTextActive]}>{template.label}</AppText>{active && <View style={styles.storyTemplateCheck}><Check size={11} color="#FFFFFF" /></View>}</Pressable>;
             })}
           </View>
-          <AppText style={styles.storyHelper}>این فقط برای ظاهرش است؛ توی حساب‌وکتاب هیچ فرقی نمی‌کند.</AppText>
+          <AppText style={styles.storyHelper}>بقیه لازم نیست برنامه رو نصب کنند.</AppText>
 
           <Pressable accessibilityRole="button" disabled={!newStoryName.trim()} onPress={goToPeopleStep} style={[styles.createStoryButton, !newStoryName.trim() && styles.saveButtonDisabled]}>
             <ArrowLeft size={20} color="#FFFFFF" />
@@ -1966,7 +2006,7 @@ function DongoApp() {
             </View>
           ))}
           <Pressable accessibilityRole="button" onPress={onAdd} style={styles.addSubButton}>
-            <Plus size={14} color={C.purple} />
+            <Plus size={14} color={C.purpleDark} />
             <AppText style={styles.addSubText}>{owner ? `افزودن عضو خانوادهٔ ${owner}` : 'افزودن عضو خانواده'}</AppText>
           </Pressable>
         </View>
@@ -2034,6 +2074,13 @@ function DongoApp() {
                     value={companion.name}
                     onChangeText={(text) => changeCompanionName(index, text)}
                     style={styles.headNameInput}
+                    ref={node=>{companionsRef.current[index]=node;}}
+                    accessibilityLabel={`نام همراه ${index+1}`} returnKeyType="next"
+                    onSubmitEditing={()=>{
+                      if (!newCompanions[index].name.trim()) return;
+                      if (!newCompanions[index+1]) setNewCompanions(list=>[...list,{name:'',subs:[]}]);
+                      requestAnimationFrame(()=>companionsRef.current[index+1]?.focus());
+                    }}
                     placeholder={splitByFamily ? 'سرپرست خانواده' : `اسم نفر ${faNumber.format(index + 2)}`}
                     placeholderTextColor={C.faint}
                     textAlign="right"
@@ -2056,7 +2103,7 @@ function DongoApp() {
         </View>
 
         <Pressable accessibilityRole="button" onPress={() => setNewCompanions((current) => [...current, { name: '', subs: [] }])} style={styles.addCompanionButton}>
-          <UserPlus size={17} color={C.purple} />
+          <UserPlus size={17} color={C.purpleDark} />
           <AppText style={styles.addCompanionText}>{splitByFamily ? 'افزودن خانواده' : 'افزودن نفر'}</AppText>
         </Pressable>
 
@@ -2064,7 +2111,7 @@ function DongoApp() {
 
         <View style={styles.storyStepActions}>
           <Pressable accessibilityRole="button" onPress={() => setStoryStep(1)} style={styles.storyBackButton}>
-            <ArrowRight size={18} color={C.purple} />
+            <ArrowRight size={18} color={C.purpleDark} />
             <AppText style={styles.storyBackText}>مرحله قبل</AppText>
           </Pressable>
           <Pressable accessibilityRole="button" disabled={cloudBusy || hasTooShortName} onPress={() => void createStory()} style={[styles.createStoryButtonGrow, (cloudBusy || hasTooShortName) && styles.saveButtonDisabled]}>
@@ -2084,7 +2131,7 @@ function DongoApp() {
     return (
       <>
         <View style={styles.dashboardHero}>
-          <View style={styles.dashboardHeroIcon}><WalletCards size={27} color={C.purple} /></View>
+          <View style={styles.dashboardHeroIcon}><WalletCards size={27} color={C.purpleDark} /></View>
           <View style={styles.dashboardHeroCopy}><AppText style={styles.dashboardEyebrow}>ماجراهای من</AppText><AppText style={styles.dashboardTitle}>{ongoing.length
               ? `${faNumber.format(ongoing.length)} ماجرای در جریان`
               : completed.length ? 'همه ماجراهایت تمام شده' : 'هنوز ماجرایی نداری'}</AppText><AppText style={styles.dashboardText}>{ongoing.length
@@ -2093,10 +2140,10 @@ function DongoApp() {
         </View>
         <View style={styles.dashboardActions}>
           <Pressable accessibilityRole="button" onPress={openNewStory} style={styles.dashboardNewStory}><Plus size={19} color="#FFFFFF" /><AppText style={styles.dashboardNewStoryText}>ساخت ماجرای جدید</AppText></Pressable>
-          <Pressable accessibilityRole="button" onPress={openJoinModal} style={styles.dashboardJoinStory}><UserPlus size={18} color={C.purple} /><AppText style={styles.dashboardJoinStoryText}>پیوستن با کد</AppText></Pressable>
+          <Pressable accessibilityRole="button" onPress={openJoinModal} style={styles.dashboardJoinStory}><UserPlus size={18} color={C.purpleDark} /><AppText style={styles.dashboardJoinStoryText}>پیوستن با کد</AppText></Pressable>
         </View>
 
-        {renderAdCard()}
+
 
         <View style={styles.dashboardSectionHead}><View style={styles.ongoingCount}><AppText style={styles.ongoingCountText}>{faNumber.format(ongoing.length)}</AppText></View><AppText style={styles.sectionTitle}>ماجراهای در جریان</AppText></View>
         <View style={styles.dashboardStoryList}>{ongoing.length ? ongoing.map(renderStoryCard) : <View style={styles.inlineEmpty}><AppText style={styles.inlineEmptyTitle}>ماجرای در جریانی نداری</AppText><AppText style={styles.inlineEmptyText}>یک ماجرای تازه بساز و خرج‌ها را ثبت کن.</AppText></View>}</View>
@@ -2239,7 +2286,7 @@ function DongoApp() {
           {accountError ? <AppText style={styles.accountError}>{accountError}</AppText> : null}
           <Pressable accessibilityRole="button" disabled={accountSaving} onPress={() => void saveAccount()} style={({ pressed }) => [styles.accountSaveButton, pressed && styles.pressed, accountSaving && styles.saveButtonDisabled]}><ButtonBusy busy={accountSaving}><Check size={17} color="#FFFFFF" /></ButtonBusy><AppText style={styles.accountSaveText}>{accountSaving ? 'در حال ذخیره…' : 'ذخیره تغییرات'}</AppText></Pressable>
         </View>}
-        {renderAdCard()}
+
         <Pressable accessibilityRole="button" disabled={cloudBusy} onPress={() => setSignOutModal(true)} style={({ pressed }) => [styles.accountLogoutButton, pressed && styles.pressed, cloudBusy && { opacity: 0.65 }]}><LogOut size={18} color={C.debt} /><AppText style={styles.accountLogoutText}>خروج از حساب</AppText></Pressable>
         {/* Asked for after a release where the only way to know which build was
             on the phone was Android's own app-info screen. */}
@@ -2278,36 +2325,37 @@ function DongoApp() {
         </View>
         {screenAd.callToAction
           ? <View style={styles.adCardCta}><AppText style={styles.adCardCtaText}>{screenAd.callToAction}</AppText></View>
-          : <ChevronLeft size={18} color={C.purple} />}
+          : <ChevronLeft size={18} color={C.purpleDark} />}
       </Pressable>
     );
   }
 
   function renderHome() {
+    if (!complete) return renderIncomplete();
     const positive = currentBalance >= 0;
     return (
       <>
-        <LinearGradient colors={['#7562E7', '#5742C6']} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.hero}>
+        <LinearGradient colors={['#573AC6', '#392291']} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.hero}>
           <View style={styles.heroBlobOne} />
           <View style={styles.heroBlobTwo} />
           <View style={styles.heroCopy}>
             <View style={styles.heroTag}>
               <Sparkles size={14} color="#FFE49B" fill="#FFE49B" />
-              <AppText style={styles.heroTagText}>وضعیت حساب تو</AppText>
+              <AppText style={styles.heroTagText}>حساب من</AppText>
             </View>
             {/* A balance of zero used to read "طلب داری ۰ تومان". */}
-            <AppText style={styles.heroLabel}>{currentBalance === 0 ? 'حسابت با بقیه صاف است' : positive ? 'بقیه به تو بدهکارند' : 'تو بدهکاری'}</AppText>
+            <AppText style={styles.heroLabel}>{!expenses.length ? 'اولین خرج رو اضافه کن' : currentBalance === 0 ? 'حسابت صافه' : positive ? 'طلب داری' : 'بدهکاری'}</AppText>
             {currentBalance !== 0 && <AppText numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.55} style={styles.heroAmount}>{formatMoney(Math.abs(currentBalance))}</AppText>}
             <AppText style={styles.heroHint}>{currentBalance === 0
-              ? 'نه از کسی طلب داری، نه به کسی بدهکاری.'
-              : 'برای اینکه ببینی چه کسی به چه کسی بدهد، پایین «تسویه» را بزن.'}</AppText>
+              ? 'سهم هر نفر بعد از ثبت خرج محاسبه می‌شه.'
+              : 'جزئیات هر پرداخت رو در تسویه ببین.'}</AppText>
           </View>
-          <Image source={require('./assets/dong-mascot-optimized.png')} style={styles.heroMascot} resizeMode="contain" />
+          {!compact && <Image source={require('./assets/dong-mascot-optimized.png')} style={styles.heroMascot} resizeMode="contain" />}
         </LinearGradient>
-
-        {renderAdCard()}
-
-        <View style={styles.statsRow}>
+        {!storyCompleted && <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={expenses.length ? ()=>setTab('settlement') : openExpenseModal}>
+          <AppText style={styles.actionText}>{expenses.length ? (transfers.length ? `بررسی ${faNumber.format(transfers.length)} پرداخت باقی‌مانده`:'مشاهدهٔ تسویه') : '+ ثبت اولین خرج'}</AppText>
+        </Pressable>}
+        <View style={[styles.statsRow,compact && {flexDirection:'column'}]}>
           <View style={[styles.statCard, { backgroundColor: C.yellowPale }]}>
             <View style={[styles.statIcon, { backgroundColor: C.yellow }]}><ReceiptText size={20} color={C.ink} /></View>
             <View style={styles.statCopy}>
@@ -2330,7 +2378,7 @@ function DongoApp() {
 
         <View style={styles.sectionHead}>
           {!storyCompleted ? <Pressable accessibilityRole="button" onPress={openNewMemberModal} style={styles.textButton}>
-            <Plus size={15} color={C.purple} /><AppText style={styles.textButtonLabel}>افزودن نفر</AppText>
+            <Plus size={15} color={C.purpleDark} /><AppText style={styles.textButtonLabel}>افزودن نفر</AppText>
           </Pressable> : <View style={styles.completedBadge}><Check size={11} color={C.mintDark} /><AppText style={styles.completedBadgeText}>تمام‌شده</AppText></View>}
           <View style={styles.sectionTitleWrap}>
             <AppText style={styles.sectionEyebrow}>{storyName}</AppText>
@@ -2355,7 +2403,7 @@ function DongoApp() {
                   </AppText>
                   {/* "۱ سهم" on a one-person account is accounting vocabulary with
                       nothing to say. It only means something above one. */}
-                  {(member.shareUnits ?? 1) > 1 && <View style={styles.memberUnitsBadge}><Users size={11} color={C.purple} /><AppText style={styles.memberUnitsText}>دونگ {faNumber.format(member.shareUnits ?? 1)} نفر</AppText></View>}
+                  {(member.shareUnits ?? 1) > 1 && <View style={styles.memberUnitsBadge}><Users size={11} color={C.purpleDark} /><AppText style={styles.memberUnitsText}>دونگ {faNumber.format(member.shareUnits ?? 1)} نفر</AppText></View>}
                   {(member.shareUnits ?? 1) > 1 && <AppText numberOfLines={2} style={styles.householdNamesPreview}>{member.householdMembers?.length ? member.householdMembers.join('، ') : 'برای ثبت اسم افراد، کارت را بزن'}</AppText>}
                 </View>
               </Pressable>
@@ -2373,13 +2421,20 @@ function DongoApp() {
                 <AppText style={styles.loneMemberButtonText}>دعوت با کد</AppText>
               </Pressable>
               <Pressable accessibilityRole="button" onPress={openNewMemberModal} style={styles.loneMemberSecondary}>
-                <Plus size={16} color={C.purple} />
+                <Plus size={16} color={C.purpleDark} />
                 <AppText style={styles.loneMemberSecondaryText}>خودم ثبت می‌کنم</AppText>
               </Pressable>
             </View>
           </View>
         )}
 
+        {members.length>1 && <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={()=>{
+          openNewStory();setNewStoryName(storyName+' جدید');setNewStoryTemplate(storyTemplate);
+          setSplitByFamily(members.some(m=>(m.shareUnits??1)>1));
+          setOwnerSubNames(currentMember?.householdMembers?.slice(1)??[]);
+          setNewCompanions(members.filter(m=>!m.isMe).map(m=>({name:m.name,subs:m.householdMembers?.slice(1)??[]})));
+        }}><AppText style={styles.actionText}>گروه جدید با همین اسم‌ها</AppText>
+          <AppText style={styles.helperText}>همراه‌ها مهمان می‌شوند. حساب‌ها و خرج‌ها منتقل نمی‌شوند.</AppText></Pressable>}
         <View style={styles.sectionHeadSimple}>
           <Pressable accessibilityRole="button" onPress={() => setTab('expenses')}>
             <AppText style={styles.seeAll}>دیدن همه</AppText>
@@ -2409,7 +2464,7 @@ function DongoApp() {
     return (
       <>
         <View style={styles.pageIntro}>
-          <View style={styles.pageIcon}><ReceiptText size={26} color={C.purple} /></View>
+          <View style={styles.pageIcon}><ReceiptText size={26} color={C.purpleDark} /></View>
           <View style={styles.pageIntroCopy}>
             <AppText style={styles.pageTitle}>خرج‌های این ماجرا</AppText>
             <AppText style={styles.pageSubtitle}>{expenseFilter === 'all'
@@ -2417,7 +2472,7 @@ function DongoApp() {
               : `${faNumber.format(filteredExpenses.length)} از ${faNumber.format(expenses.length)} خرج · ${formatMoney(filteredTotal)}`}</AppText>
           </View>
         </View>
-        {renderAdCard()}
+
         {/* Filters over a list you can take in at a glance are three controls
             that do nothing yet, and they arrive before the list itself. */}
         {/* The chips are hidden on short lists, so they must also appear
@@ -2446,7 +2501,13 @@ function DongoApp() {
     );
   }
 
+  function renderIncomplete() {
+    return <View style={styles.emptyCard}><AppText style={styles.emptyTitle}>مانده‌ها هنوز کامل نیست</AppText>
+      <AppText style={styles.emptyText}>برای جلوگیری از محاسبه اشتباه، اطلاعات را دوباره بگیر.</AppText>
+      <Pressable accessibilityRole="button" onPress={()=>void syncFromCloud()} style={styles.primaryStoryButton}><AppText style={styles.primaryStoryButtonText}>تلاش دوباره</AppText></Pressable></View>;
+  }
   function renderSettlement() {
+    if (!complete) return renderIncomplete();
     // Nobody can transfer money to someone whose card they cannot see, so ask
     // for it right where the need shows up rather than hiding it in settings.
     // …and only when somebody is actually about to pay this reader. Otherwise
@@ -2460,10 +2521,131 @@ function DongoApp() {
     const cardPromptReady = typedCardDigits === 16 && !accountSaving;
     return (
       <>
+        <View style={styles.settlementHero}>
+          <View style={styles.settlementConfettiOne} />
+          <View style={styles.settlementConfettiTwo} />
+          <View style={styles.settlementHeroIcon}><HandCoins size={30} color={C.purpleDark} /></View>
+          <View style={styles.settlementHeroCopy}>
+            <AppText style={styles.settlementKicker}>{currentBalance===0?'حساب من صاف است':(currentBalance>0?'طلب من ‌ ':'بدهی من ‌ ')+formatMoney(Math.abs(currentBalance))}</AppText>
+            <AppText style={styles.settlementHeadline}>{transfers.length
+              ? `${faNumber.format(transfers.length)} پرداخت مانده تا حساب همه صاف شود`
+              : 'حساب همه صاف است'}</AppText>
+            <AppText style={styles.settlementDescription}>{transfers.length
+              ? 'پرداخت نقدی یا کارت‌به‌کارت رو بعد از انجامش اینجا ثبت کن.'
+              : 'حساب همه با هم صاف است. تا خرج تازه‌ای ثبت نشود، اینجا کاری نداری.'}</AppText>
+          </View>
+        </View>
+
+
+
+        {expenses.length>0 && <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={()=>setSharing(true)}><AppText style={styles.actionText}>اشتراک خلاصهٔ حساب</AppText></Pressable>}
+        {sharing && <ShareSummary makeText={named=>summary(named?storyName:'',members,expenses,transfers)} onClose={()=>setSharing(false)}/>}
+        {/* "کمینه قطعی" was the algorithm describing itself. Whether the plan is
+            provably minimal or merely direct changes nothing the user has to do. */}
+        {transfers.length > 0 && (
+          <View style={styles.sectionHeadSimple}>
+            <AppText style={styles.sectionTitle}>چه کسی به چه کسی پول بدهد</AppText>
+          </View>
+        )}
+        <View style={styles.transferList}>
+          {transfers.length === 0 ? (
+            <View style={styles.emptyCard}>
+              <Image source={require('./assets/dong-mascot-optimized.png')} style={styles.emptyMascot} resizeMode="contain" />
+              <AppText style={styles.emptyTitle}>همه‌چی حسابه!</AppText>
+              <AppText style={styles.emptyText}>هیچ پرداختی باقی نمونده.</AppText>
+            </View>
+          ) : transfers.map((transfer, index) => {
+            const from = memberById(transfer.fromId);
+            const to = memberById(transfer.toId);
+            const toCard = memberCards[transfer.toId];
+            return (
+              <View style={styles.transferCard} key={`${transfer.fromId}-${transfer.toId}-${index}`}>
+                <View style={styles.stepBadge}><AppText style={styles.stepNumber}>{faNumber.format(index + 1)}</AppText></View>
+                <View style={styles.transferPeople}>
+                  <View style={styles.transferPerson}><Avatar member={from} size={44} /><AppText style={styles.transferName}>{from?.isMe ? 'من' : from?.name}</AppText><AppText style={styles.transferRole}>می‌دهد به</AppText></View>
+                  <View style={styles.transferArrow}><ArrowLeft size={23} color={C.purpleDark} strokeWidth={2.5} /></View>
+                  <View style={styles.transferPerson}><Avatar member={to} size={44} /><AppText style={styles.transferName}>{to?.isMe ? 'من' : to?.name}</AppText><AppText style={styles.transferRole}>می‌گیرد</AppText></View>
+                </View>
+                <View style={styles.transferDivider} />
+                {toCard ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`کپی شماره کارت ${to?.name}`}
+                    onPress={() => void copyCardNumber(toCard, to?.name ?? '')}
+                    style={({ pressed }) => [styles.transferCardRow, pressed && styles.pressed]}
+                  >
+                    <View style={styles.transferCardCopyIcon}><Copy size={15} color={C.purpleDark} /></View>
+                    <View style={styles.transferCardCopy}>
+                      <AppText style={styles.transferCardLabel}>کارت {to?.name}</AppText>
+                      <AppText selectable style={styles.transferCardNumber}>{formatCardNumber(toCard)}</AppText>
+                    </View>
+                  </Pressable>
+                ) : (
+                  <View style={styles.transferCardMissing}>
+                    <AppText style={styles.transferCardMissingText}>{memberCardsFailed && to?.kind !== 'guest'
+                      ? 'شماره کارت‌ها این بار خوانده نشد. صفحه تسویه را دوباره باز کن.'
+                      : to?.isMe
+                        ? 'شماره کارت اختیاریه. اگر پول رو گرفتی، دریافت رو ثبت کن.'
+                        : to?.kind === 'guest'
+                          ? `${to?.name} در اپ نیست؛ پرداخت نقدی رو هم می‌تونی ثبت کنی.`
+                          : `${to?.name} هنوز شماره کارتی ثبت نکرده.`}</AppText>
+                  </View>
+                )}
+                <View style={styles.transferFooter}>
+                  {/* The same button used to say "پرداخت کردم" on every row, even
+                      the rows where the reader is the one being paid. */}
+                  {(canManageGuests || from?.isMe || to?.isMe) && <Pressable accessibilityRole="button" accessibilityLabel={`ثبت پرداخت ${formatMoney(transfer.amount)} از ${from?.name} به ${to?.name}`} accessibilityState={{ disabled: cloudBusy }} disabled={cloudBusy} style={[styles.paidButton, cloudBusy && styles.saveButtonDisabled]} onPress={() => {paymentKey.current=randomUUID();setPendingTransfer(transfer)}}>
+                    <Check size={16} color={C.purpleDark} /><AppText style={styles.paidButtonText}>{from?.isMe ? 'پرداخت کردم' : to?.isMe ? 'دریافت کردم' : 'پرداخت شد'}</AppText>
+                  </Pressable>}
+                  <Pressable accessibilityRole="button" accessibilityLabel="کپی مبلغ به تومان" onPress={()=>{void Clipboard.setStringAsync(String(transfer.amount)).then(()=>showToast('مبلغ به تومان کپی شد')).catch(()=>showError('امکان کپی نیست'));}} style={styles.transferAmountBox}>
+                    <AppText style={styles.transferAmountLabel}>کپی مبلغ</AppText>
+                    <AppText style={styles.transferAmount}>{formatMoney(transfer.amount)}</AppText>
+                  </Pressable>
+                </View>
+              </View>
+            );
+          })}
+        </View>
+        {Platform.OS!=='web' && transfers.length>0 && <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={reminder.toggle}><AppText style={styles.actionText}>{reminder.scheduled?'لغو یادآوری':'فردا یادآوری کن'}</AppText></Pressable>}
+        {payments.length>0 && <View style={styles.entryPanel}>
+          <AppText style={styles.sectionTitle}>تاریخچهٔ پرداخت‌ها</AppText>
+          {[...payments].reverse().map(p=><View key={p.id}>
+            <AppText style={styles.helperText}>{p.reverses?'اصلاح · ':''}{memberById(p.fromId)?.name} به {memberById(p.toId)?.name} · {formatMoney(p.amount)} · {p.createdAt}</AppText>
+            {currentUserId && p.enteredBy===currentUserId && !p.reverses && !payments.some(x=>x.reverses===p.id) &&
+              <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={()=>{paymentKey.current=randomUUID();setPendingTransfer({fromId:p.toId,toId:p.fromId,amount:p.amount,reverses:p.id});}}><AppText style={styles.actionText}>اصلاح ثبت اشتباه</AppText></Pressable>}
+          </View>)}
+        </View>}
+        {!transfers.length && payments.length>0 && Platform.OS!=='web' && <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={async()=>{
+          try{const review=await import('expo-store-review'); if(await review.isAvailableAsync())return await review.requestReview();}catch{}
+          showToast('امتیازدهی از صفحهٔ برنامه در فروشگاه در دسترسه.');
+        }}><AppText style={styles.actionText}>ثبت نظر دربارهٔ دنگودونگ</AppText></Pressable>}
+        <AppText style={styles.helperText}>ماندهٔ همهٔ اعضا</AppText>
+        <View style={styles.balanceSummary}>
+          {balances.map((balance) => {
+            const member = memberById(balance.memberId);
+            const positive = balance.amount >= 0;
+            return (
+              <View key={balance.memberId} style={styles.balancePill}>
+                <Avatar member={member} size={34} />
+                <View style={styles.balancePillCopy}>
+                  <AppText style={styles.balancePillName}>{member?.name}</AppText>
+                  {/* A leading + or − is a maths convention, not a Persian one.
+                      The words say the same thing without needing to be taught. */}
+                  <AppText style={[styles.balancePillValue, { color: positive ? C.mintDark : C.debt }]}>
+                    {balance.amount === 0
+                      ? (member?.isMe ? 'حسابت صاف است' : 'حسابش صاف است')
+                      : `${faNumber.format(Math.abs(balance.amount))} ${positive ? 'طلبکار' : 'بدهکار'}`}
+                  </AppText>
+                </View>
+              </View>
+            );
+          })}
+        </View>
+
         {needsOwnCard && (
           <View style={styles.cardPrompt}>
             <View style={styles.cardPromptHead}>
-              <View style={styles.cardPromptIcon}><WalletCards size={22} color={C.purple} /></View>
+              <View style={styles.cardPromptIcon}><WalletCards size={22} color={C.purpleDark} /></View>
               <View style={styles.cardPromptCopy}>
                 <AppText style={styles.cardPromptTitle}>شماره کارتت را ثبت کن</AppText>
                 <AppText style={styles.cardPromptText}>تا وقتی ثبت نکنی، بقیه نمی‌دانند دونگت را به کدام کارت بریزند.</AppText>
@@ -2502,111 +2684,6 @@ function DongoApp() {
               : 'فقط شماره کارت. رمز و CVV2 و تاریخ انقضا را نه می‌پرسیم نه ذخیره می‌کنیم.'}</AppText>
           </View>
         )}
-        <View style={styles.settlementHero}>
-          <View style={styles.settlementConfettiOne} />
-          <View style={styles.settlementConfettiTwo} />
-          <View style={styles.settlementHeroIcon}><HandCoins size={30} color={C.purple} /></View>
-          <View style={styles.settlementHeroCopy}>
-            <AppText style={styles.settlementKicker}>تسویه حساب</AppText>
-            <AppText style={styles.settlementHeadline}>{transfers.length
-              ? `${faNumber.format(transfers.length)} پرداخت مانده تا حساب همه صاف شود`
-              : 'حساب همه صاف است'}</AppText>
-            <AppText style={styles.settlementDescription}>{transfers.length
-              ? 'پایین نوشته چه کسی به چه کسی چقدر بدهد. هر پرداختی که انجام شد، همان‌جا ثبتش کن.'
-              : 'حساب همه با هم صاف است. تا خرج تازه‌ای ثبت نشود، اینجا کاری نداری.'}</AppText>
-          </View>
-        </View>
-
-        {renderAdCard()}
-
-        <View style={styles.balanceSummary}>
-          {balances.map((balance) => {
-            const member = memberById(balance.memberId);
-            const positive = balance.amount >= 0;
-            return (
-              <View key={balance.memberId} style={styles.balancePill}>
-                <Avatar member={member} size={34} />
-                <View style={styles.balancePillCopy}>
-                  <AppText style={styles.balancePillName}>{member?.name}</AppText>
-                  {/* A leading + or − is a maths convention, not a Persian one.
-                      The words say the same thing without needing to be taught. */}
-                  <AppText style={[styles.balancePillValue, { color: positive ? C.mintDark : C.debt }]}>
-                    {balance.amount === 0
-                      ? (member?.isMe ? 'حسابت صاف است' : 'حسابش صاف است')
-                      : `${faNumber.format(Math.abs(balance.amount))} ${positive ? 'طلبکار' : 'بدهکار'}`}
-                  </AppText>
-                </View>
-              </View>
-            );
-          })}
-        </View>
-
-        {/* "کمینه قطعی" was the algorithm describing itself. Whether the plan is
-            provably minimal or merely direct changes nothing the user has to do. */}
-        {transfers.length > 0 && (
-          <View style={styles.sectionHeadSimple}>
-            <AppText style={styles.sectionTitle}>چه کسی به چه کسی پول بدهد</AppText>
-          </View>
-        )}
-        <View style={styles.transferList}>
-          {transfers.length === 0 ? (
-            <View style={styles.emptyCard}>
-              <Image source={require('./assets/dong-mascot-optimized.png')} style={styles.emptyMascot} resizeMode="contain" />
-              <AppText style={styles.emptyTitle}>همه‌چی حسابه!</AppText>
-              <AppText style={styles.emptyText}>هیچ پرداختی باقی نمونده.</AppText>
-            </View>
-          ) : transfers.map((transfer, index) => {
-            const from = memberById(transfer.fromId);
-            const to = memberById(transfer.toId);
-            const toCard = memberCards[transfer.toId];
-            return (
-              <View style={styles.transferCard} key={`${transfer.fromId}-${transfer.toId}-${index}`}>
-                <View style={styles.stepBadge}><AppText style={styles.stepNumber}>{faNumber.format(index + 1)}</AppText></View>
-                <View style={styles.transferPeople}>
-                  <View style={styles.transferPerson}><Avatar member={from} size={44} /><AppText style={styles.transferName}>{from?.isMe ? 'من' : from?.name}</AppText><AppText style={styles.transferRole}>می‌دهد به</AppText></View>
-                  <View style={styles.transferArrow}><ArrowLeft size={23} color={C.purple} strokeWidth={2.5} /></View>
-                  <View style={styles.transferPerson}><Avatar member={to} size={44} /><AppText style={styles.transferName}>{to?.isMe ? 'من' : to?.name}</AppText><AppText style={styles.transferRole}>می‌گیرد</AppText></View>
-                </View>
-                <View style={styles.transferDivider} />
-                {toCard ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`کپی شماره کارت ${to?.name}`}
-                    onPress={() => void copyCardNumber(toCard, to?.name ?? '')}
-                    style={({ pressed }) => [styles.transferCardRow, pressed && styles.pressed]}
-                  >
-                    <View style={styles.transferCardCopyIcon}><Copy size={15} color={C.purple} /></View>
-                    <View style={styles.transferCardCopy}>
-                      <AppText style={styles.transferCardLabel}>کارت {to?.name}</AppText>
-                      <AppText selectable style={styles.transferCardNumber}>{formatCardNumber(toCard)}</AppText>
-                    </View>
-                  </Pressable>
-                ) : (
-                  <View style={styles.transferCardMissing}>
-                    <AppText style={styles.transferCardMissingText}>{memberCardsFailed && to?.kind !== 'guest'
-                      ? 'شماره کارت‌ها این بار خوانده نشد. صفحه تسویه را دوباره باز کن.'
-                      : to?.isMe
-                        ? 'هنوز شماره کارتت را نداده‌ای. از بالای همین صفحه واردش کن تا بقیه بتوانند دونگت را بریزند.'
-                        : to?.kind === 'guest'
-                          ? `${to?.name} در اپ نیست؛ شماره کارتش را باید خودت بپرسی.`
-                          : `${to?.name} هنوز شماره کارتی ثبت نکرده.`}</AppText>
-                  </View>
-                )}
-                <View style={styles.transferFooter}>
-                  {/* The same button used to say "پرداخت کردم" on every row, even
-                      the rows where the reader is the one being paid. */}
-                  <Pressable accessibilityRole="button" accessibilityLabel={`ثبت پرداخت ${formatMoney(transfer.amount)} از ${from?.name} به ${to?.name}`} accessibilityState={{ disabled: cloudBusy }} disabled={cloudBusy} style={[styles.paidButton, cloudBusy && styles.saveButtonDisabled]} onPress={() => setPendingTransfer(transfer)}>
-                    <Check size={16} color={C.purple} /><AppText style={styles.paidButtonText}>{from?.isMe ? 'پرداخت کردم' : to?.isMe ? 'دریافت کردم' : 'پرداخت شد'}</AppText>
-                  </Pressable>
-                  <View style={styles.transferAmountBox}>
-                    <AppText style={styles.transferAmountLabel}>مبلغ</AppText>
-                    <AppText style={styles.transferAmount}>{formatMoney(transfer.amount)}</AppText>
-                  </View>
-                </View>
-              </View>
-            );
-          })}
-        </View>
       </>
     );
   }
@@ -2614,7 +2691,7 @@ function DongoApp() {
   if (!storyName) {
     return (
       <View style={[styles.safeArea, { paddingTop: insets.top }]}>
-        <StatusBar style="dark" />
+        <StatusBar style="auto" />
         {/* "حساب من" lives on the bottom nav, and the bottom nav only exists
             once there is a story. Somebody who has just installed the app was
             therefore unable to reach the one screen that tells them their data
@@ -2643,26 +2720,27 @@ function DongoApp() {
             <Image source={require('./assets/dong-mascot-optimized.png')} style={styles.welcomeMascot} resizeMode="contain" />
           </View>
           <View style={styles.welcomeCopy}>
-            <AppText style={styles.welcomeTitle}>هنوز هیچ ماجرایی نساختی</AppText>
-            <AppText style={styles.welcomeText}>هر شام و سفر و خرید مشترکی که خرجش را با هم حساب می‌کنید، اینجا یک «ماجرا» است.</AppText>
-            <AppText style={styles.welcomeText}>یک ماجرا بساز و بقیه را دعوت کن. هر کس هم اپ ندارد، خودت اسمش را ثبت کن.</AppText>
+            <AppText style={styles.welcomeTitle}>دُنگ هر نفر چقدر شد؟</AppText>
+            <AppText style={styles.welcomeText}>خرج رو وارد کن، سهم هر نفر رو ببین.{"\n"}برای کل جمع، یک گوشی کافیه.</AppText>
           </View>
           <Pressable accessibilityRole="button" style={styles.primaryStoryButton} onPress={openNewStory}>
             <Plus size={21} color="#FFFFFF" />
-            <AppText style={styles.primaryStoryButtonText}>ساخت ماجرای جدید</AppText>
+            <AppText style={styles.primaryStoryButtonText}>شروع تقسیم هزینه</AppText>
           </Pressable>
           <Pressable accessibilityRole="button" style={styles.secondaryStoryButton} onPress={openJoinModal}>
-            <UserPlus size={20} color={C.purple} />
-            <AppText style={styles.secondaryStoryButtonText}>با کد دعوت به ماجرا بپیوند</AppText>
+            <UserPlus size={20} color={C.purpleDark} />
+            <AppText style={styles.secondaryStoryButtonText}>کد دعوت دارم</AppText>
           </Pressable>
-          <View style={styles.templatePreview}>
-            {STORY_TEMPLATES.slice(0, 4).map((template) => (
-              <View key={template.id} style={styles.templatePreviewItem}><AppText style={styles.templateEmoji}>{template.emoji}</AppText><AppText style={styles.templatePreviewText}>{template.label}</AppText></View>
-            ))}
-          </View>
+          <Pressable accessibilityRole="button" accessibilityState={{expanded:example}} style={[styles.inlineAction,{width:'100%'}]} onPress={()=>setExample(v=>!v)}>
+            <AppText style={styles.actionText}>{example?'بستن مثال':'مثال شام سه‌نفره را ببین'}</AppText>
+          </Pressable>
+          {example && <View style={styles.entryPanel}>
+            <AppText style={styles.actionText}>شام جمعه · ۴۵۰٬۰۰۰ تومان</AppText>
+            <AppText style={styles.helperText}>تو کل پول شام رو دادی. سهم هر نفر ۱۵۰٬۰۰۰ تومنه. سارا و مهدی هر کدوم همین مبلغ رو به تو می‌دن.</AppText>
+          </View>}
         </ScrollView>}
 
-        <Modal visible={storyModal} animationType="slide" transparent onRequestClose={() => setStoryModal(false)}>
+        <Modal visible={storyModal} animationType={reduceMotion?"none":"slide"} transparent onRequestClose={() => setStoryModal(false)}>
           {storyModal && (
           <View style={[styles.modalBackdrop, { paddingBottom: bottomInset }]}>
               <View style={[styles.storySheet, { height: sheetHeight }]} accessibilityViewIsModal>
@@ -2670,7 +2748,7 @@ function DongoApp() {
               <View style={styles.sheetHeader}>
                 <Pressable accessibilityRole="button" accessibilityLabel="بستن" style={styles.sheetClose} onPress={() => setStoryModal(false)}><X size={21} color={C.ink} /></Pressable>
                 <View style={styles.sheetHeaderCopy}><AppText style={styles.sheetTitle}>ماجرای جدید</AppText><AppText style={styles.sheetSubtitle}>{storyStep === 1 ? 'مرحله ۱ از ۲ · موضوع دونگ‌هات' : 'مرحله ۲ از ۲ · چه کسانی هستند'}</AppText></View>
-                <View style={styles.sheetSpark}><Sparkles size={20} color={C.purple} /></View>
+                <View style={styles.sheetSpark}><Sparkles size={20} color={C.purpleDark} /></View>
               </View>
               <ScrollView
                 style={styles.sheetScroll}
@@ -2685,11 +2763,11 @@ function DongoApp() {
           )}
         </Modal>
         {renderFamilyInfoModal()}
-        <Modal visible={joinModal} animationType="fade" transparent onRequestClose={() => setJoinModal(false)}>
+        <Modal visible={joinModal} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setJoinModal(false)}>
           {joinModal && (
           <ScrollView style={styles.centeredScroll} contentContainerStyle={[styles.centeredBackdropContent, { paddingBottom: 22 + bottomInset }]} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
             <View style={styles.dialog} accessibilityViewIsModal>
-              <View style={styles.dialogIcon}><UserPlus size={26} color={C.purple} /></View>
+              <View style={styles.dialogIcon}><UserPlus size={26} color={C.purpleDark} /></View>
               <AppText style={styles.dialogTitle}>پیوستن به ماجرا</AppText>
               <AppText style={styles.dialogText}>کدی را که سازنده ماجرا برایت فرستاده وارد کن.</AppText>
               <TextInput autoCapitalize="characters" autoCorrect={false} maxLength={8} style={[styles.formInput, styles.joinCodeInput]} value={joinCode} onChangeText={(value) => setJoinCode(value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase())} placeholder="کد ۸ کاراکتری" placeholderTextColor={C.faint} textAlign="center" autoFocus />
@@ -2718,7 +2796,7 @@ function DongoApp() {
 
   return (
     <View style={[styles.safeArea, { paddingTop: insets.top }]}>
-      <StatusBar style="dark" />
+      <StatusBar style="auto" />
       {/* The back arrow and the bell used to share one slot, so the only way
           into notifications disappeared on most screens. The bell has its own
           corner now, and the empty view keeps the title centred without it. */}
@@ -2746,7 +2824,7 @@ function DongoApp() {
         <Pressable accessibilityRole="button" accessibilityLabel={`اعلان‌ها، ${faNumber.format(notificationItems.length)} مورد`} onPress={() => setNotificationsModal(true)} style={styles.iconButton}><Bell size={21} color={C.ink} />{notificationItems.length > 0 && <View style={styles.notificationBadge}><AppText style={styles.notificationBadgeText}>{faNumber.format(notificationItems.length)}</AppText></View>}</Pressable>
       </View>
 
-      <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+      <ScrollView key={storyId+tab+String(storiesHome)} contentContainerStyle={styles.content} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         {storiesHome ? renderStoriesDashboard() : (
           <>
             {tab === 'home' && renderHome()}
@@ -2755,6 +2833,7 @@ function DongoApp() {
             {tab === 'account' && renderAccount()}
           </>
         )}
+        {expenses.length>0 && tab!=='settlement' && renderAdCard()}
         {/* Extra room so account fields stay scrollable above the keyboard. */}
         <View style={{ height: (keyboardVisible ? keyboardInset : insets.bottom) + 118 }} />
       </ScrollView>
@@ -2765,11 +2844,11 @@ function DongoApp() {
           otherwise hover over the keyboard and cover the field being typed in. */}
       {!keyboardVisible && <View style={[styles.bottomNav, { bottom: insets.bottom + 10 }]}>
         <Pressable accessibilityRole="tab" accessibilityState={{ selected: !storiesHome && tab === 'home' }} onPress={() => { setStoriesHome(false); setTab('home'); }} style={styles.navItem}>
-          <View style={[styles.navIconWrap, !storiesHome && tab === 'home' && styles.navIconWrapActive]}><Home size={21} color={!storiesHome && tab === 'home' ? C.purple : C.faint} fill={!storiesHome && tab === 'home' ? C.purplePale : 'transparent'} /></View>
+          <View style={[styles.navIconWrap, !storiesHome && tab === 'home' && styles.navIconWrapActive]}><Home size={21} color={!storiesHome && tab === 'home' ? C.purpleDark : C.faint} fill={!storiesHome && tab === 'home' ? C.purplePale : 'transparent'} /></View>
           <AppText style={[styles.navLabel, !storiesHome && tab === 'home' && styles.navLabelActive]}>خانه</AppText>
         </Pressable>
         <Pressable accessibilityRole="tab" accessibilityState={{ selected: !storiesHome && tab === 'expenses' }} onPress={() => { setStoriesHome(false); setTab('expenses'); }} style={styles.navItem}>
-          <View style={[styles.navIconWrap, tab === 'expenses' && styles.navIconWrapActive]}><ReceiptText size={21} color={tab === 'expenses' ? C.purple : C.faint} /></View>
+          <View style={[styles.navIconWrap, tab === 'expenses' && styles.navIconWrapActive]}><ReceiptText size={21} color={tab === 'expenses' ? C.purpleDark : C.faint} /></View>
           <AppText style={[styles.navLabel, tab === 'expenses' && styles.navLabelActive]}>خرج‌ها</AppText>
         </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel="ثبت خرج جدید" onPress={openExpenseModal} style={({ pressed }) => [styles.addNavItem, (storiesHome || storyCompleted) && styles.addNavDisabled, pressed && styles.addNavPressed]}>
@@ -2777,16 +2856,16 @@ function DongoApp() {
           <AppText style={styles.addNavLabel}>خرج جدید</AppText>
         </Pressable>
         <Pressable accessibilityRole="tab" accessibilityState={{ selected: !storiesHome && tab === 'settlement' }} onPress={() => { setStoriesHome(false); setTab('settlement'); }} style={styles.navItem}>
-          <View style={[styles.navIconWrap, tab === 'settlement' && styles.navIconWrapActive]}><HandCoins size={22} color={tab === 'settlement' ? C.purple : C.faint} /></View>
+          <View style={[styles.navIconWrap, tab === 'settlement' && styles.navIconWrapActive]}><HandCoins size={22} color={tab === 'settlement' ? C.purpleDark : C.faint} /></View>
           <AppText style={[styles.navLabel, tab === 'settlement' && styles.navLabelActive]}>تسویه</AppText>
         </Pressable>
         <Pressable accessibilityRole="tab" accessibilityState={{ selected: !storiesHome && tab === 'account' }} onPress={() => { setStoriesHome(false); setTab('account'); void loadAccount(); }} style={styles.navItem}>
-          <View style={[styles.navIconWrap, tab === 'account' && styles.navIconWrapActive]}><UserRound size={21} color={tab === 'account' ? C.purple : C.faint} /></View>
+          <View style={[styles.navIconWrap, tab === 'account' && styles.navIconWrapActive]}><UserRound size={21} color={tab === 'account' ? C.purpleDark : C.faint} /></View>
           <AppText style={[styles.navLabel, tab === 'account' && styles.navLabelActive]}>حساب من</AppText>
         </Pressable>
       </View>}
 
-      <Modal visible={storySwitcher} animationType="fade" transparent onRequestClose={() => setStorySwitcher(false)}>
+      <Modal visible={storySwitcher} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setStorySwitcher(false)}>
         {storySwitcher && (
         <View style={[styles.centeredBackdrop, { paddingBottom: 22 + bottomInset }]}>
           <View style={styles.storySwitcherCard} accessibilityViewIsModal>
@@ -2804,7 +2883,7 @@ function DongoApp() {
                   <Pressable key={story.id} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => switchStory(story)} style={[styles.storyListItem, active && styles.storyListItemActive]}>
                     <View style={styles.storyListEmoji}><AppText style={styles.storyTemplateEmoji}>{template.emoji}</AppText></View>
                     <View style={styles.storyListCopy}><View style={styles.storyListNameRow}>{active && <View style={styles.activeStoryBadge}><AppText style={styles.activeStoryBadgeText}>فعال</AppText></View>}<AppText style={styles.storyListName}>{story.name}</AppText></View><AppText style={styles.storyListMeta}>{faNumber.format(peopleCount)} نفر · {faNumber.format(story.expenses.length)} خرج · {formatMoney(storyTotal)}</AppText></View>
-                    <ChevronLeft size={19} color={active ? C.purple : C.faint} />
+                    <ChevronLeft size={19} color={active ? C.purpleDark : C.faint} />
                   </Pressable>
                 );
               })}
@@ -2815,14 +2894,14 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={notificationsModal} animationType="fade" transparent onRequestClose={() => setNotificationsModal(false)}>
+      <Modal visible={notificationsModal} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setNotificationsModal(false)}>
         {notificationsModal && (
         <View style={[styles.centeredBackdrop, { paddingBottom: 22 + bottomInset }]}>
           <View style={styles.notificationsCard} accessibilityViewIsModal>
             <View style={styles.switcherHeader}>
               <Pressable accessibilityRole="button" accessibilityLabel="بستن اعلان‌ها" style={styles.sheetClose} onPress={() => setNotificationsModal(false)}><X size={20} color={C.ink} /></Pressable>
               <View style={styles.switcherHeaderCopy}><AppText style={styles.dialogTitle}>طلب‌ها و بدهی‌ها</AppText><AppText style={styles.dialogTextCompact}>در همهٔ ماجراهای تو</AppText></View>
-              <View style={styles.notificationHeaderIcon}><Bell size={21} color={C.purple} /></View>
+              <View style={styles.notificationHeaderIcon}><Bell size={21} color={C.purpleDark} /></View>
             </View>
             <ScrollView style={styles.notificationsList} contentContainerStyle={styles.notificationsListContent} showsVerticalScrollIndicator={false}>
               {notificationItems.length ? notificationItems.map((item) => (
@@ -2844,7 +2923,7 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={expenseDetailsModal} animationType="fade" transparent onRequestClose={() => setExpenseDetailsModal(false)}>
+      <Modal visible={expenseDetailsModal} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setExpenseDetailsModal(false)}>
         {expenseDetailsModal && (
         <View style={[styles.centeredBackdrop, { paddingBottom: 22 + bottomInset }]}>
           <View style={styles.expenseDetailsCard} accessibilityViewIsModal>
@@ -2857,17 +2936,21 @@ function DongoApp() {
               <View style={styles.expenseDetailsTotal}><AppText style={styles.expenseDetailsTotalLabel}>کل این خرج</AppText><AppText style={styles.expenseDetailsTotalValue}>{formatMoney(selectedExpense.amount)}</AppText></View>
               <AppText style={styles.expenseDetailsSectionTitle}>سهم هر نفر</AppText>
               <ScrollView style={styles.expenseAllocationsList} contentContainerStyle={styles.expenseAllocationsContent}>
-                {(selectedExpense.allocations ?? []).map((allocation) => {
+                {selectedExpense.people?.length ? selectedExpense.people.map(p=><View key={p.id} style={styles.expenseAllocationRow}>
+                  <AppText style={styles.expenseAllocationCopy}>{expensePeople.find(x=>x.id===p.id)?.name ?? 'عضو قبلی'}{p.item?' · '+p.item:''}</AppText>
+                  <AppText style={styles.expenseAllocationAmount}>{formatMoney(p.amount)}</AppText>
+                </View>) : (selectedExpense.allocations ?? []).map((allocation) => {
                   const member = memberById(allocation.memberId);
                   return <View key={allocation.memberId} style={styles.expenseAllocationRow}><Avatar member={member} size={39} /><View style={styles.expenseAllocationCopy}><AppText style={styles.expenseAllocationName}>{member?.isMe ? 'من' : member?.name}</AppText>{allocation.label && <AppText style={styles.expenseAllocationLabel}>{allocation.label}</AppText>}</View><AppText style={styles.expenseAllocationAmount}>{formatMoney(allocation.amount)}</AppText></View>;
                 })}
               </ScrollView>
               <View style={styles.expenseAuthorRow}>
-                <View style={styles.expenseAuthorIcon}><UserRound size={15} color={C.purple} /></View>
+                <View style={styles.expenseAuthorIcon}><UserRound size={15} color={C.purpleDark} /></View>
                 <AppText style={styles.expenseAuthorText}>{selectedExpense.createdById
                   ? `ثبت‌شده توسط ${expenseAuthorName(selectedExpense)}`
                   : 'معلوم نیست این خرج را چه کسی ثبت کرده'}</AppText>
               </View>
+              {!storyCompleted && <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={()=>openExpenseEditor(selectedExpense,true)}><AppText style={styles.actionText}>ثبت یک خرج مشابه</AppText></Pressable>}
               {canEditExpense(selectedExpense) ? (
                 <View style={styles.expenseOwnerActions}>
                   <Pressable accessibilityRole="button" disabled={cloudBusy} style={[styles.expenseDeleteButton, cloudBusy && styles.saveButtonDisabled]} onPress={() => setDeleteExpenseTarget(selectedExpense)}><Trash2 size={17} color={C.debt} /><AppText style={styles.expenseDeleteText}>حذف</AppText></Pressable>
@@ -2883,7 +2966,7 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={storyModal} animationType="slide" transparent onRequestClose={() => setStoryModal(false)}>
+      <Modal visible={storyModal} animationType={reduceMotion?"none":"slide"} transparent onRequestClose={() => setStoryModal(false)}>
         {storyModal && (
         <View style={[styles.modalBackdrop, { paddingBottom: bottomInset }]}>
           <View style={[styles.storySheet, { height: sheetHeight }]} accessibilityViewIsModal>
@@ -2891,7 +2974,7 @@ function DongoApp() {
             <View style={styles.sheetHeader}>
               <Pressable accessibilityRole="button" accessibilityLabel="بستن" style={styles.sheetClose} onPress={() => setStoryModal(false)}><X size={21} color={C.ink} /></Pressable>
               <View style={styles.sheetHeaderCopy}><AppText style={styles.sheetTitle}>ماجرای جدید</AppText><AppText style={styles.sheetSubtitle}>{storyStep === 1 ? 'مرحله ۱ از ۲ · موضوع دونگ‌هات' : 'مرحله ۲ از ۲ · چه کسانی هستند'}</AppText></View>
-              <View style={styles.sheetSpark}><Sparkles size={20} color={C.purple} /></View>
+              <View style={styles.sheetSpark}><Sparkles size={20} color={C.purpleDark} /></View>
             </View>
             <ScrollView
               style={styles.sheetScroll}
@@ -2909,7 +2992,7 @@ function DongoApp() {
 
       {renderFamilyInfoModal()}
 
-      <Modal visible={finishModal} animationType="fade" transparent onRequestClose={() => setFinishModal(false)}>
+      <Modal visible={finishModal} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setFinishModal(false)}>
         {finishModal && (
         <View style={[styles.centeredBackdrop, { paddingBottom: 22 + bottomInset }]}>
           <View style={styles.finishDialog} accessibilityViewIsModal>
@@ -2931,7 +3014,7 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={deleteStoryModal} animationType="fade" transparent onRequestClose={() => setDeleteStoryModal(false)}>
+      <Modal visible={deleteStoryModal} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setDeleteStoryModal(false)}>
         {deleteStoryModal && (
         <View style={[styles.centeredBackdrop, { paddingBottom: 22 + bottomInset }]}>
           <View style={styles.finishDialog} accessibilityViewIsModal>
@@ -2948,7 +3031,7 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={Boolean(deleteExpenseTarget)} animationType="fade" transparent onRequestClose={() => setDeleteExpenseTarget(null)}>
+      <Modal visible={Boolean(deleteExpenseTarget)} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setDeleteExpenseTarget(null)}>
         {deleteExpenseTarget && (
         <View style={[styles.centeredBackdrop, { paddingBottom: 22 + bottomInset }]}>
           <View style={styles.finishDialog} accessibilityViewIsModal>
@@ -2969,7 +3052,7 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={Boolean(deleteMemberTarget)} animationType="fade" transparent onRequestClose={() => setDeleteMemberTarget(null)}>
+      <Modal visible={Boolean(deleteMemberTarget)} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setDeleteMemberTarget(null)}>
         {deleteMemberTarget && (
         <View style={[styles.centeredBackdrop, { paddingBottom: 22 + bottomInset }]}>
           <View style={styles.finishDialog} accessibilityViewIsModal>
@@ -2985,7 +3068,7 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={signOutModal} animationType="fade" transparent onRequestClose={() => setSignOutModal(false)}>
+      <Modal visible={signOutModal} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setSignOutModal(false)}>
         {signOutModal && (
         <View style={[styles.centeredBackdrop, { paddingBottom: 22 + bottomInset }]}>
           <View style={styles.finishDialog} accessibilityViewIsModal>
@@ -3004,18 +3087,18 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={Boolean(pendingTransfer)} animationType="fade" transparent onRequestClose={() => setPendingTransfer(null)}>
+      <Modal visible={Boolean(pendingTransfer)} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setPendingTransfer(null)}>
         {pendingTransfer && (
         <View style={[styles.centeredBackdrop, { paddingBottom: 22 + bottomInset }]}>
           <View style={styles.finishDialog} accessibilityViewIsModal>
             <View style={styles.finishDialogIcon}><HandCoins size={28} color={C.mintDark} /></View>
-            <AppText style={styles.dialogTitle}>این پرداخت انجام شد؟</AppText>
+            <AppText style={styles.dialogTitle}>{pendingTransfer.reverses?'این ثبت اصلاح بشه؟':'این پرداخت انجام شد؟'}</AppText>
             <AppText style={styles.finishDialogText}>
-              {pendingTransfer
+              {pendingTransfer.reverses ? `یک سند معکوس برای ${formatMoney(pendingTransfer.amount)} ثبت می‌شه و اصل پرداخت در تاریخچه می‌مونه. پولی جابه‌جا نمی‌شه.` : pendingTransfer
                 ? `ثبت می‌شود که «${memberById(pendingTransfer.fromId)?.name ?? ''}» مبلغ ${formatMoney(pendingTransfer.amount)} را به «${memberById(pendingTransfer.toId)?.name ?? ''}» پرداخت کرده و مانده‌حساب همه اعضا به‌روز می‌شود.`
                 : ''}
             </AppText>
-            <View style={styles.deleteWarning}><AppText style={styles.deleteWarningText}>بقیه هم این را می‌بینند و بعدش نمی‌شود پسش گرفت.</AppText></View>
+            <View style={styles.deleteWarning}><AppText style={styles.deleteWarningText}>اعضای گروه این ثبت را می‌بینند. دنگودونگ پولی منتقل نمی‌کند.</AppText></View>
             <View style={styles.dialogActions}>
               <Pressable accessibilityRole="button" style={styles.dialogCancel} onPress={() => setPendingTransfer(null)}><AppText style={styles.dialogCancelText}>انصراف</AppText></Pressable>
               <Pressable accessibilityRole="button" accessibilityState={{ disabled: cloudBusy }} disabled={cloudBusy} style={[styles.finishConfirmButton, cloudBusy && styles.saveButtonDisabled]} onPress={() => { if (pendingTransfer) void markTransferPaid(pendingTransfer); }}><ButtonBusy busy={cloudBusy}><Check size={18} color="#FFFFFF" /></ButtonBusy><AppText style={styles.dialogAddText}>{cloudBusy ? 'در حال ثبت…' : 'بله، ثبت کن'}</AppText></Pressable>
@@ -3025,11 +3108,11 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={editMemberModal} animationType="fade" transparent onRequestClose={() => setEditMemberModal(false)}>
+      <Modal visible={editMemberModal} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setEditMemberModal(false)}>
         {editMemberModal && (
         <ScrollView style={styles.centeredScroll} contentContainerStyle={[styles.centeredBackdropContent, { paddingBottom: 22 + bottomInset }]} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
           <View style={styles.dialog} accessibilityViewIsModal>
-            <View style={styles.dialogIcon}><Pencil size={24} color={C.purple} /></View>
+            <View style={styles.dialogIcon}><Pencil size={24} color={C.purpleDark} /></View>
             <AppText style={styles.dialogTitle}>ویرایش این نفر</AppText>
             <AppText style={styles.dialogText}>{editingMember?.kind === 'guest' ? 'اسم و تعداد نفراتش را می‌توانی عوض کنی.' : 'اسمش را خودش توی حسابش گذاشته و تو نمی‌توانی عوضش کنی.'}</AppText>
             <TextInput editable={editingMember?.kind === 'guest'} style={[styles.formInput, editingMember?.kind !== 'guest' && styles.readonlyInput]} value={editMemberName} onChangeText={setEditMemberName} placeholder="اسم این نفر" placeholderTextColor={C.faint} textAlign="right" />
@@ -3055,7 +3138,7 @@ function DongoApp() {
                   </View>
                 ))}
                 <Pressable accessibilityRole="button" onPress={() => { setEditHouseholdNameInputs((current) => [...current, '']); setEditMemberUnits((current) => String(Math.min(12, Number(current || 1) + 1))); }} style={styles.addSubButton}>
-                  <Plus size={14} color={C.purple} />
+                  <Plus size={14} color={C.purpleDark} />
                   <AppText style={styles.addSubText}>افزودن عضو خانواده</AppText>
                 </Pressable>
               </View>
@@ -3075,7 +3158,7 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={expenseModal} animationType="slide" transparent onRequestClose={() => { setExpenseModal(false); setEditingExpense(null); }}>
+      <Modal visible={expenseModal} animationType={reduceMotion?"none":"slide"} transparent onRequestClose={() => { setExpenseModal(false); setEditingExpense(null); }}>
         {expenseModal && (
         <View style={[styles.modalBackdrop, { paddingBottom: bottomInset }]}>
           <View style={[styles.sheet, { height: sheetHeight }]} accessibilityViewIsModal>
@@ -3083,7 +3166,7 @@ function DongoApp() {
             <View style={styles.sheetHeader}>
               <Pressable accessibilityRole="button" accessibilityLabel="بستن" style={styles.sheetClose} onPress={() => { setExpenseModal(false); setEditingExpense(null); }}><X size={21} color={C.ink} /></Pressable>
               <View style={styles.sheetHeaderCopy}><AppText style={styles.sheetTitle}>{editingExpense ? 'ویرایش خرج' : 'خرج جدید'}</AppText><AppText style={styles.sheetSubtitle}>{editingExpense ? 'تغییرات روی دونگ همه اثر می‌گذارد' : 'مبلغی که پرداخت شد را وارد کن'}</AppText></View>
-              <View style={styles.sheetSpark}><Sparkles size={20} color={C.purple} /></View>
+              <View style={styles.sheetSpark}><Sparkles size={20} color={C.purpleDark} /></View>
             </View>
 
             <ScrollView style={styles.sheetScroll} contentContainerStyle={styles.sheetScrollContent} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
@@ -3093,7 +3176,7 @@ function DongoApp() {
                   <AppText style={styles.amountUnit}>تومان</AppText>
                   <TextInput
                     accessibilityLabel="مبلغ خرج به تومان"
-                    style={styles.amountInput}
+                    style={[styles.amountInput, {fontSize:amount.length>9?18:compact?23:30}]}
                     value={amount ? faNumber.format(Number(amount)) : ''}
                     onChangeText={(value) => setAmount(normalizeDigits(value).replace(/^0+/, '').slice(0, MAX_AMOUNT_DIGITS))}
                     placeholder="۰"
@@ -3103,11 +3186,15 @@ function DongoApp() {
                     autoFocus
                   />
                 </View>
-                {numericAmount > 0 && <AppText style={styles.amountHint}>سهم هر نفر حدوداً {formatMoney(sharePreview)}</AppText>}
+                {numericAmount > 0 && <AppText style={styles.amountHint}>{splitMode==='equal' ? `تقسیم بین ${faNumber.format(selectedShareUnits)} نفر` : `جمع سهم‌ها ${formatMoney(enteredShareTotal)}`}</AppText>}
               </View>
 
+              <Pressable accessibilityRole="button" accessibilityState={{expanded:detailsOpen}} style={styles.inlineAction} onPress={()=>setDetailsOpen(v=>!v)}>
+                <AppText style={styles.actionText}>{detailsOpen?'بستن جزئیات':`${title || categoryInfo(category).label}  ·  تغییر نام و دسته‌بندی`}</AppText>
+              </Pressable>
+              {detailsOpen && <>
               <AppText style={styles.formLabel}>خرجِ چی بود؟</AppText>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.categoryChoices}>
+              <View style={styles.categoryChoices}>
                 {CATEGORIES.map((item) => {
                   const Icon = item.Icon;
                   const active = category === item.id;
@@ -3119,13 +3206,14 @@ function DongoApp() {
                     </Pressable>
                   );
                 })}
-              </ScrollView>
+              </View>
 
               <AppText style={styles.formLabel}>اسم این خرج (دلخواه)</AppText>
               <TextInput style={styles.formInput} value={title} onChangeText={setTitle} placeholder="مثلاً شام کنار دریا" placeholderTextColor={C.faint} textAlign="right" />
+              </>}
 
               <AppText style={styles.formLabel}>چه کسی پرداخت کرد؟</AppText>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.personChoices}>
+              <View style={styles.personChoices}>
                 {members.map((member) => {
                   const active = payerId === member.id;
                   return (
@@ -3135,16 +3223,16 @@ function DongoApp() {
                     </Pressable>
                   );
                 })}
-              </ScrollView>
+              </View>
 
 
               {splitMode === 'equal' ? (
                 <>
-                  <View style={styles.splitHeader}><View style={styles.equalBadge}><AppText style={styles.equalBadgeText}>سهم هر نفر حدوداً {formatMoney(sharePreview)}</AppText></View><View style={styles.splitHeaderCopy}><AppText style={styles.formLabelNoMargin}>چه کسانی در این خرج بودند؟</AppText><AppText style={styles.formHelper}>همه از اول تیک خورده‌اند. هر کس نبوده، اسمش را بزن تا برداشته شود.</AppText></View></View>
+                  <View style={styles.splitHeader}><View style={styles.equalBadge}><AppText style={styles.equalBadgeText}>{numericAmount && selectedShareUnits ? (numericAmount%selectedShareUnits ? 'سهم دقیق کنار هر نام' : `نفری ${formatMoney(sharePreview)}`) : 'تقسیم مساوی'}</AppText></View><View style={styles.splitHeaderCopy}><AppText style={styles.formLabelNoMargin}>چه کسانی در این خرج بودند؟</AppText><AppText style={styles.formHelper}>همه از اول تیک خورده‌اند. هر کس نبوده، اسمش را بزن تا برداشته شود.</AppText></View></View>
                   {/* Unticking people is easy to overshoot, so there is a way back. */}
                   {selectedPersonIds.length < expensePeople.length && (
                     <Pressable accessibilityRole="button" onPress={() => setSelectedPersonIds(expensePeople.map((person) => person.id))} style={styles.selectAllButton}>
-                      <Check size={14} color={C.purple} />
+                      <Check size={14} color={C.purpleDark} />
                       <AppText style={styles.selectAllText}>انتخاب همه ({faNumber.format(expensePeople.length)} نفر)</AppText>
                     </Pressable>
                   )}
@@ -3157,7 +3245,7 @@ function DongoApp() {
                         <View style={styles.householdAccountHead}><Avatar member={member} size={36} /><View style={styles.householdAccountCopy}><AppText style={styles.householdAccountName}>{member.isMe ? (accountName.trim() || 'من') : member.name}</AppText><AppText style={styles.householdAccountHint}>{(member.shareUnits ?? 1) > 1 ? `${faNumber.format(member.shareUnits ?? 1)} نفر در این حساب` : 'یک نفر'}</AppText></View></View>
                         <View style={styles.personNameChips}>{expensePeople.filter((person) => person.memberId === member.id).map((person) => {
                           const active = selectedPersonIds.includes(person.id);
-                          return <Pressable key={person.id} accessibilityRole="checkbox" accessibilityState={{ checked: active }} onPress={() => toggleExpensePerson(person.id)} style={[styles.personNameChip, active && styles.personNameChipActive]}><AppText style={[styles.personNameChipText, active && styles.personNameChipTextActive]}>{person.name}</AppText>{active && <Check size={12} color="#FFFFFF" />}</Pressable>;
+                          return <Pressable key={person.id} accessibilityRole="checkbox" accessibilityState={{ checked: active }} onPress={() => toggleExpensePerson(person.id)} style={[styles.personNameChip, active && styles.personNameChipActive]}><AppText style={[styles.personNameChipText, active && styles.personNameChipTextActive]}>{person.name}{active && numericAmount>0 ? ' · '+faNumber.format(equalAmounts.get(person.id) ?? 0):''}</AppText>{active && <Check size={12} color="#FFFFFF" />}</Pressable>;
                         })}</View>
                       </View>)}
                     </View>
@@ -3165,7 +3253,7 @@ function DongoApp() {
                     <View style={styles.personNameChips}>{expensePeople.map((person) => {
                       const active = selectedPersonIds.includes(person.id);
                       const member = memberById(person.memberId);
-                      return <Pressable key={person.id} accessibilityRole="checkbox" accessibilityState={{ checked: active }} onPress={() => toggleExpensePerson(person.id)} style={[styles.personNameChip, active && styles.personNameChipActive]}><AppText style={[styles.personNameChipText, active && styles.personNameChipTextActive]}>{member?.isMe ? 'من' : person.name}</AppText>{active && <Check size={12} color="#FFFFFF" />}</Pressable>;
+                      return <Pressable key={person.id} accessibilityRole="checkbox" accessibilityState={{ checked: active }} onPress={() => toggleExpensePerson(person.id)} style={[styles.personNameChip, active && styles.personNameChipActive]}><AppText style={[styles.personNameChipText, active && styles.personNameChipTextActive]}>{member?.isMe ? 'من' : person.name}{active && numericAmount>0 ? ' · '+faNumber.format(equalAmounts.get(person.id) ?? 0):''}</AppText>{active && <Check size={12} color="#FFFFFF" />}</Pressable>;
                     })}</View>
                   )}
                 </>
@@ -3183,7 +3271,7 @@ function DongoApp() {
                   </View>)}
                   {numericAmount > 0 && enteredShareTotal !== numericAmount && (
                     <Pressable accessibilityRole="button" onPress={fillSharesEqually} style={styles.selectAllButton}>
-                      <Check size={14} color={C.purple} />
+                      <Check size={14} color={C.purpleDark} />
                       <AppText style={styles.selectAllText}>پر کردن مساوی بین {faNumber.format(expensePeople.length)} نفر</AppText>
                     </Pressable>
                   )}
@@ -3225,11 +3313,11 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={memberModal} animationType="fade" transparent onRequestClose={() => setMemberModal(false)}>
+      <Modal visible={memberModal} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setMemberModal(false)}>
         {memberModal && (
         <ScrollView style={styles.centeredScroll} contentContainerStyle={[styles.centeredBackdropContent, { paddingBottom: 22 + bottomInset }]} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
           <View style={styles.dialog} accessibilityViewIsModal>
-            <View style={styles.dialogIcon}><Users size={26} color={C.purple} /></View>
+            <View style={styles.dialogIcon}><Users size={26} color={C.purpleDark} /></View>
             <AppText style={styles.dialogTitle}>یک نفر دیگر</AppText>
             <View style={styles.memberModeTabs}>
               <Pressable disabled={!canManageGuests} onPress={() => setMemberMode('guest')} style={[styles.memberModeTab, memberMode === 'guest' && styles.memberModeTabActive, !canManageGuests && styles.memberModeTabDisabled]}><AppText style={memberMode === 'guest' ? styles.memberModeTabTextActive : styles.memberModeTabText}>خودم ثبتش می‌کنم</AppText></Pressable>
@@ -3259,7 +3347,7 @@ function DongoApp() {
                 <AppText style={styles.dialogText}>این کد را بفرست برای کسی که دنگودونگ دارد. وارد که شد، خودش می‌آید توی ماجرا.</AppText>
                 <View style={styles.inviteCodeCard}><AppText style={styles.inviteCodeLabel}>کد دعوت ماجرا</AppText><AppText selectable style={styles.inviteCodeValue}>{activeStory?.inviteCode ?? '--------'}</AppText></View>
                 <View style={styles.inviteActions}>
-                  <Pressable accessibilityRole="button" style={styles.inviteSecondaryButton} onPress={copyInviteCode}><Copy size={17} color={C.purple} /><AppText style={styles.inviteSecondaryText}>کپی کد</AppText></Pressable>
+                  <Pressable accessibilityRole="button" style={styles.inviteSecondaryButton} onPress={copyInviteCode}><Copy size={17} color={C.purpleDark} /><AppText style={styles.inviteSecondaryText}>کپی کد</AppText></Pressable>
                   <Pressable accessibilityRole="button" style={styles.invitePrimaryButton} onPress={shareInviteCode}><UserPlus size={17} color="#FFFFFF" /><AppText style={styles.invitePrimaryText}>ارسال دعوت</AppText></Pressable>
                 </View>
                 <Pressable accessibilityRole="button" style={styles.inviteCloseButton} onPress={() => setMemberModal(false)}><AppText style={styles.dialogCancelText}>بستن</AppText></Pressable>
@@ -3270,11 +3358,11 @@ function DongoApp() {
         )}
       </Modal>
 
-      <Modal visible={joinModal} animationType="fade" transparent onRequestClose={() => setJoinModal(false)}>
+      <Modal visible={joinModal} animationType={reduceMotion?"none":"fade"} transparent onRequestClose={() => setJoinModal(false)}>
         {joinModal && (
         <ScrollView style={styles.centeredScroll} contentContainerStyle={[styles.centeredBackdropContent, { paddingBottom: 22 + bottomInset }]} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
           <View style={styles.dialog} accessibilityViewIsModal>
-            <View style={styles.dialogIcon}><UserPlus size={26} color={C.purple} /></View>
+            <View style={styles.dialogIcon}><UserPlus size={26} color={C.purpleDark} /></View>
             <AppText style={styles.dialogTitle}>پیوستن به ماجرا</AppText>
             <AppText style={styles.dialogText}>کدی را که سازنده ماجرا برایت فرستاده وارد کن.</AppText>
             <TextInput autoCapitalize="characters" autoCorrect={false} maxLength={8} style={[styles.formInput, styles.joinCodeInput]} value={joinCode} onChangeText={(value) => setJoinCode(value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase())} placeholder="کد ۸ کاراکتری" placeholderTextColor={C.faint} textAlign="center" autoFocus />
@@ -3300,558 +3388,11 @@ function DongoApp() {
   );
 }
 
-const styles = StyleSheet.create({
-  defaultText: { fontFamily: F.regular, color: C.ink, writingDirection: 'rtl' },
-  loading: { flex: 1, backgroundColor: C.canvas },
-  safeArea: { flex: 1, backgroundColor: C.canvas },
-  topBar: { height: 72, paddingHorizontal: 18, flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'space-between', backgroundColor: C.canvas },
-  iconButtonPlaceholder: { width: 44, height: 44 },
-  headerStoryName: { fontFamily: F.black, fontSize: 17, lineHeight: 26, maxWidth: 168, textAlign: 'right' },
-  iconButton: { width: 44, height: 44, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: C.paper, borderWidth: 1, borderColor: C.line },
-  brand: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  brandCopy: { alignItems: 'flex-end' },
-  brandName: { fontFamily: F.black, fontSize: 19, lineHeight: 28 },
-  brandTagline: { fontFamily: F.medium, color: C.muted, fontSize: 10, lineHeight: 16 },
-  brandMark: { width: 42, height: 42, borderRadius: 15, backgroundColor: C.purple, alignItems: 'center', justifyContent: 'center', transform: [{ rotate: '-4deg' }] },
-  content: { paddingHorizontal: 18, paddingTop: 8 },
-  // The mascot used to be absolutely positioned and overlapped the balance copy
-  // on narrower phones. Laying them out in a row lets the text keep whatever
-  // width is left instead of being covered.
-  hero: { height: 226, borderRadius: 30, overflow: 'hidden', padding: 21, flexDirection: 'row-reverse', alignItems: 'flex-end', shadowColor: C.purpleDark, shadowOpacity: 0.22, shadowRadius: 16, shadowOffset: { width: 0, height: 9 }, elevation: 7 },
-  heroBlobOne: { position: 'absolute', width: 170, height: 170, borderRadius: 85, backgroundColor: 'rgba(255,255,255,0.09)', left: -55, top: -65 },
-  heroBlobTwo: { position: 'absolute', width: 94, height: 94, borderRadius: 47, backgroundColor: 'rgba(255,200,87,0.18)', right: 96, bottom: -50 },
-  heroCopy: { flex: 1, alignItems: 'flex-end', zIndex: 2 },
-  heroTag: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(31,20,89,0.28)', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 13 },
-  heroTagText: { fontFamily: F.semi, color: '#FFFFFF', fontSize: 11 },
-  heroLabel: { fontFamily: F.medium, color: '#E8E3FF', fontSize: 13, marginTop: 13 },
-  heroAmount: { fontFamily: F.black, color: '#FFFFFF', fontSize: 25, lineHeight: 40, textAlign: 'right' },
-  heroHint: { fontFamily: F.medium, color: '#EAE6FF', fontSize: 11, lineHeight: 19, textAlign: 'right', marginTop: 4 },
-  heroMascot: { width: 152, height: 184, marginLeft: -32, marginBottom: -21 },
-  adCard: { flexDirection: 'row-reverse', alignItems: 'center', gap: 11, backgroundColor: C.paper, borderRadius: 22, borderWidth: 1, borderColor: C.line, padding: 12, marginTop: 12 },
-  adCardImage: { width: 52, height: 52, borderRadius: 16, backgroundColor: C.canvas },
-  adCardCopy: { flex: 1, alignItems: 'flex-end' },
-  adCardTitleRow: { flexDirection: 'row-reverse', alignItems: 'center', gap: 6 },
-  adCardTag: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 7, backgroundColor: C.yellowPale },
-  adCardTagText: { fontFamily: F.bold, fontSize: 8, color: '#8A6410' },
-  adCardTitle: { flex: 1, fontFamily: F.bold, fontSize: 12, textAlign: 'right' },
-  adCardText: { fontFamily: F.medium, fontSize: 10, color: C.muted, lineHeight: 17, textAlign: 'right', marginTop: 3 },
-  adCardCta: { paddingHorizontal: 11, minHeight: 33, borderRadius: 12, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center' },
-  adCardCtaText: { fontFamily: F.bold, fontSize: 10, color: C.purpleDark },
-  statsRow: { flexDirection: 'row-reverse', gap: 10, marginTop: 18 },
-  statCard: { flex: 1, minHeight: 82, borderRadius: 22, padding: 12, flexDirection: 'row-reverse', alignItems: 'center', gap: 10, borderWidth: 1, borderColor: 'rgba(37,32,58,0.05)' },
-  statIcon: { width: 39, height: 39, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
-  statCopy: { flex: 1, alignItems: 'flex-end' },
-  statLabel: { fontFamily: F.medium, fontSize: 10, color: C.muted, marginBottom: 3 },
-  statValue: { fontFamily: F.bold, fontSize: 12, textAlign: 'right' },
-  sectionHead: { flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', marginTop: 28, marginBottom: 13 },
-  sectionTitleWrap: { alignItems: 'flex-end' },
-  sectionEyebrow: { fontFamily: F.medium, color: C.purple, fontSize: 10, marginBottom: 2 },
-  sectionTitle: { fontFamily: F.extra, fontSize: 18, lineHeight: 28 },
-  textButton: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10 },
-  textButtonLabel: { fontFamily: F.semi, fontSize: 11, color: C.purple },
-  membersStrip: { flexDirection: 'row-reverse', flexWrap: 'wrap', gap: 10, paddingBottom: 4 },
-  memberCard: { flexGrow: 1, flexBasis: '46%', minWidth: 150, backgroundColor: C.paper, borderRadius: 22, padding: 12, flexDirection: 'row-reverse', alignItems: 'center', gap: 10, borderWidth: 1, borderColor: C.line },
-  memberCardCopy: { flex: 1, alignItems: 'flex-end' },
-  nameRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  memberCardName: { fontFamily: F.bold, fontSize: 14 },
-  meBadge: { backgroundColor: C.purplePale, borderRadius: 8, paddingHorizontal: 6, paddingVertical: 2 },
-  meText: { fontFamily: F.bold, color: C.purple, fontSize: 8 },
-  memberBalance: { fontFamily: F.semi, fontSize: 10, marginTop: 4 },
-  memberUnitsBadge: { flexDirection: 'row', alignItems: 'center', gap: 3, backgroundColor: C.purplePale, borderRadius: 8, paddingHorizontal: 6, paddingVertical: 3, marginTop: 5 },
-  memberUnitsText: { fontFamily: F.bold, color: C.purple, fontSize: 7 },
-  householdNamesPreview: { maxWidth: 112, fontFamily: F.medium, color: C.muted, fontSize: 7, lineHeight: 13, marginTop: 5, textAlign: 'right' },
-  sectionHeadSimple: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 27, marginBottom: 12 },
-  seeAll: { fontFamily: F.semi, fontSize: 11, color: C.purple },
-  expenseList: { gap: 10 },
-  expenseCard: { minHeight: 79, backgroundColor: C.paper, borderRadius: 22, padding: 12, flexDirection: 'row-reverse', alignItems: 'center', borderWidth: 1, borderColor: C.line, gap: 10 },
-  categoryBadge: { alignItems: 'center', justifyContent: 'center' },
-  expenseCopy: { flex: 1, alignItems: 'flex-end' },
-  expenseTitle: { fontFamily: F.bold, fontSize: 13, lineHeight: 22, textAlign: 'right' },
-  expensePayerRow: { flexDirection: 'row-reverse', alignItems: 'center', gap: 5, marginTop: 4 },
-  expenseMeta: { fontFamily: F.medium, color: C.muted, fontSize: 9 },
-  expenseValueBox: { alignItems: 'flex-start', minWidth: 88 },
-  expenseAmount: { fontFamily: F.bold, fontSize: 11, writingDirection: 'rtl' },
-  expenseSplit: { fontFamily: F.medium, fontSize: 9, color: C.muted, marginTop: 4 },
-  avatar: { alignItems: 'center', justifyContent: 'center' },
-  avatarBorder: { borderWidth: 3, borderColor: C.paper },
-  avatarText: { fontFamily: F.extra, color: '#FFFFFF', lineHeight: 30 },
-  pressed: { opacity: 0.75, transform: [{ scale: 0.985 }] },
-  pageIntro: { backgroundColor: C.purplePale, borderRadius: 25, padding: 17, flexDirection: 'row-reverse', alignItems: 'center', gap: 13, borderWidth: 1, borderColor: '#DDD6FA' },
-  pageIcon: { width: 52, height: 52, borderRadius: 19, backgroundColor: C.paper, alignItems: 'center', justifyContent: 'center' },
-  pageIntroCopy: { flex: 1, alignItems: 'flex-end' },
-  pageTitle: { fontFamily: F.extra, fontSize: 20 },
-  pageSubtitle: { fontFamily: F.medium, fontSize: 11, color: C.muted, marginTop: 3 },
-  filterRow: { flexDirection: 'row-reverse', gap: 8, marginTop: 17 },
-  filterChip: { minHeight: 44, paddingHorizontal: 15, borderRadius: 16, justifyContent: 'center', backgroundColor: C.paper, borderWidth: 1, borderColor: C.line },
-  filterChipActive: { backgroundColor: C.ink, borderColor: C.ink },
-  filterChipText: { fontFamily: F.semi, fontSize: 11, color: C.muted },
-  filterChipActiveText: { fontFamily: F.semi, fontSize: 11, color: '#FFFFFF' },
-  dateTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginVertical: 20 },
-  dateLine: { flex: 1, height: 1, backgroundColor: C.line },
-  dateTitle: { fontFamily: F.semi, color: C.muted, fontSize: 11 },
-  settlementHero: { backgroundColor: C.yellowPale, minHeight: 150, borderRadius: 28, padding: 18, flexDirection: 'row-reverse', alignItems: 'center', gap: 14, overflow: 'hidden', borderWidth: 1, borderColor: '#F3DDA2' },
-  settlementConfettiOne: { position: 'absolute', width: 12, height: 28, borderRadius: 6, backgroundColor: C.coral, left: 28, top: -4, transform: [{ rotate: '25deg' }] },
-  settlementConfettiTwo: { position: 'absolute', width: 13, height: 13, borderRadius: 7, backgroundColor: C.mint, right: 22, bottom: 15 },
-  settlementHeroIcon: { width: 66, height: 66, borderRadius: 24, backgroundColor: C.paper, alignItems: 'center', justifyContent: 'center', transform: [{ rotate: '-4deg' }] },
-  settlementHeroCopy: { flex: 1, alignItems: 'flex-end' },
-  settlementKicker: { fontFamily: F.semi, color: '#8C6710', fontSize: 10 },
-  settlementHeadline: { fontFamily: F.extra, fontSize: 17, lineHeight: 27, textAlign: 'right', marginTop: 3 },
-  settlementDescription: { fontFamily: F.medium, color: C.muted, fontSize: 10, textAlign: 'right', marginTop: 5 },
-  balanceSummary: { flexDirection: 'row-reverse', flexWrap: 'wrap', gap: 8, marginTop: 16 },
-  balancePill: { width: '48.7%', backgroundColor: C.paper, borderRadius: 19, padding: 10, flexDirection: 'row-reverse', alignItems: 'center', gap: 8, borderWidth: 1, borderColor: C.line },
-  balancePillCopy: { flex: 1, alignItems: 'flex-end' },
-  balancePillName: { fontFamily: F.bold, fontSize: 11 },
-  balancePillValue: { fontFamily: F.semi, fontSize: 9, marginTop: 2 },
-  optimizedBadge: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: C.mintPale, borderRadius: 11, paddingHorizontal: 9, paddingVertical: 6 },
-  optimizedText: { fontFamily: F.bold, color: C.mintDark, fontSize: 9 },
-  transferList: { gap: 11 },
-  transferCard: { backgroundColor: C.paper, borderRadius: 25, padding: 15, borderWidth: 1, borderColor: C.line, position: 'relative' },
-  stepBadge: { position: 'absolute', top: 11, left: 11, width: 26, height: 26, borderRadius: 10, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center' },
-  stepNumber: { fontFamily: F.extra, color: C.purple, fontSize: 11 },
-  transferPeople: { flexDirection: 'row-reverse', justifyContent: 'center', alignItems: 'center', gap: 16 },
-  transferPerson: { alignItems: 'center', minWidth: 74 },
-  transferName: { fontFamily: F.bold, fontSize: 12, marginTop: 5 },
-  transferRole: { fontFamily: F.medium, color: C.muted, fontSize: 8, marginTop: 1 },
-  transferArrow: { width: 44, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: C.purplePale },
-  transferDivider: { height: 1, backgroundColor: C.line, marginVertical: 13 },
-  transferFooter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  paidButton: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: C.purplePale, paddingHorizontal: 12, borderRadius: 15 },
-  paidButtonText: { fontFamily: F.bold, color: C.purple, fontSize: 10 },
-  transferAmountBox: { alignItems: 'flex-end' },
-  transferAmountLabel: { fontFamily: F.medium, color: C.muted, fontSize: 9 },
-  transferAmount: { fontFamily: F.extra, color: C.ink, fontSize: 15, marginTop: 2 },
-  emptyCard: { backgroundColor: C.paper, borderRadius: 25, padding: 22, alignItems: 'center', borderWidth: 1, borderColor: C.line },
-  emptyMascot: { width: 120, height: 120 },
-  emptyTitle: { fontFamily: F.extra, fontSize: 17 },
-  emptyText: { fontFamily: F.medium, fontSize: 11, color: C.muted, marginTop: 4 },
-  bottomNav: { position: 'absolute', left: 12, right: 12, height: 78, backgroundColor: C.paper, borderRadius: 25, flexDirection: 'row-reverse', alignItems: 'center', paddingHorizontal: 7, borderWidth: 1, borderColor: C.line, shadowColor: C.ink, shadowOpacity: 0.12, shadowRadius: 16, shadowOffset: { width: 0, height: 8 }, elevation: 10 },
-  navItem: { flex: 1, minHeight: 60, alignItems: 'center', justifyContent: 'center' },
-  navIconWrap: { width: 38, height: 30, borderRadius: 13, alignItems: 'center', justifyContent: 'center' },
-  navIconWrapActive: { backgroundColor: C.purplePale },
-  navLabel: { fontFamily: F.medium, color: C.muted, fontSize: 9, marginTop: 2 },
-  navLabelActive: { fontFamily: F.bold, color: C.purple },
-  addNavItem: { flex: 1.15, minHeight: 74, alignItems: 'center', justifyContent: 'center', marginTop: -22 },
-  addNavPressed: { transform: [{ scale: 0.94 }] },
-  addNavDisabled: { opacity: 0.35 },
-  addNavCircle: { width: 52, height: 52, borderRadius: 19, backgroundColor: C.coral, alignItems: 'center', justifyContent: 'center', borderWidth: 4, borderColor: C.paper, shadowColor: C.coral, shadowOpacity: 0.28, shadowRadius: 10, shadowOffset: { width: 0, height: 5 }, elevation: 5, transform: [{ rotate: '-3deg' }] },
-  addNavLabel: { fontFamily: F.bold, color: C.coralInk, fontSize: 9, marginTop: 1 },
-  // Anchored to the top, not the bottom. The floating nav is 78 tall and sits
-  // at insets.bottom + 10, so on any phone with gesture navigation its top edge
-  // reaches past the 98 this used to sit at — every error message was landing
-  // behind the nav bar and nobody ever saw why something failed.
-  toast: { position: 'absolute', top: 78, left: 22, right: 22, minHeight: 51, borderRadius: 18, backgroundColor: C.ink, paddingHorizontal: 14, flexDirection: 'row-reverse', alignItems: 'center', gap: 9, shadowColor: C.ink, shadowOpacity: 0.2, shadowRadius: 12, elevation: 8 },
-  toastCheck: { width: 27, height: 27, borderRadius: 10, backgroundColor: C.mint, alignItems: 'center', justifyContent: 'center' },
-  toastCheckError: { backgroundColor: C.debt },
-  toastText: { flex: 1, fontFamily: F.semi, color: '#FFFFFF', fontSize: 11, textAlign: 'right' },
-  modalBackdrop: { flex: 1, backgroundColor: 'rgba(28,22,48,0.45)', justifyContent: 'flex-end' },
-  // Height is supplied at render time from the keyboard inset.
-  sheet: { backgroundColor: C.canvas, borderTopLeftRadius: 32, borderTopRightRadius: 32, overflow: 'hidden' },
-  sheetHandle: { width: 44, height: 5, borderRadius: 3, backgroundColor: '#D8CFDF', alignSelf: 'center', marginTop: 9 },
-  sheetHeader: { minHeight: 73, paddingHorizontal: 18, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderBottomWidth: 1, borderBottomColor: C.line },
-  sheetClose: { width: 44, height: 44, borderRadius: 15, backgroundColor: C.paper, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: C.line },
-  sheetHeaderCopy: { alignItems: 'center' },
-  sheetTitle: { fontFamily: F.extra, fontSize: 18 },
-  sheetSubtitle: { fontFamily: F.medium, color: C.muted, fontSize: 9, marginTop: 1 },
-  sheetSpark: { width: 43, height: 43, borderRadius: 15, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center' },
-  sheetScroll: { flex: 1 },
-  sheetScrollContent: { padding: 18, paddingBottom: 24 },
-  amountPanel: { backgroundColor: C.purplePale, borderRadius: 25, padding: 17, borderWidth: 1, borderColor: '#DDD6FA' },
-  amountLabel: { fontFamily: F.semi, color: C.purple, fontSize: 11, textAlign: 'right' },
-  amountInputRow: { flexDirection: 'row', alignItems: 'center', marginTop: 3 },
-  amountUnit: { fontFamily: F.bold, color: C.purple, fontSize: 13, backgroundColor: C.paper, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 11 },
-  amountInput: { flex: 1, minHeight: 60, fontFamily: F.black, fontSize: 32, color: C.ink, paddingHorizontal: 10, writingDirection: 'rtl' },
-  amountHint: { fontFamily: F.medium, color: C.muted, fontSize: 10, textAlign: 'right' },
-  formLabel: { fontFamily: F.bold, fontSize: 12, textAlign: 'right', marginTop: 20, marginBottom: 9 },
-  formLabelNoMargin: { fontFamily: F.bold, fontSize: 12, textAlign: 'right' },
-  formHelper: { fontFamily: F.medium, color: C.muted, fontSize: 9, textAlign: 'right', marginTop: 2 },
-  formInput: { minHeight: 53, borderRadius: 17, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, paddingHorizontal: 15, fontFamily: F.medium, fontSize: 13, color: C.ink, writingDirection: 'rtl' },
-  categoryChoices: { flexDirection: 'row-reverse', gap: 9, paddingBottom: 2 },
-  categoryChoice: { minWidth: 82, height: 91, borderRadius: 20, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, alignItems: 'center', justifyContent: 'center', position: 'relative' },
-  categoryChoiceActive: { borderWidth: 2, borderColor: C.purple, backgroundColor: '#FAF9FF' },
-  categoryChoiceIcon: { width: 39, height: 39, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
-  categoryChoiceLabel: { fontFamily: F.semi, color: C.muted, fontSize: 10, marginTop: 6 },
-  categoryChoiceLabelActive: { fontFamily: F.bold, color: C.purple },
-  choiceCheck: { position: 'absolute', top: 7, right: 7, width: 18, height: 18, borderRadius: 7, backgroundColor: C.purple, alignItems: 'center', justifyContent: 'center' },
-  personChoices: { flexDirection: 'row-reverse', gap: 8 },
-  personChoice: { minWidth: 78, minHeight: 48, paddingHorizontal: 9, borderRadius: 17, flexDirection: 'row-reverse', alignItems: 'center', gap: 7, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line },
-  personChoiceActive: { borderColor: C.purple, backgroundColor: C.purplePale },
-  personChoiceName: { fontFamily: F.semi, color: C.muted, fontSize: 10 },
-  personChoiceNameActive: { fontFamily: F.bold, color: C.purple },
-  splitHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 21, marginBottom: 10 },
-  equalBadge: { backgroundColor: C.mintPale, borderRadius: 11, paddingHorizontal: 9, paddingVertical: 6 },
-  equalBadgeText: { fontFamily: F.bold, color: C.mintDark, fontSize: 9 },
-  participantGrid: { flexDirection: 'row-reverse', flexWrap: 'wrap', gap: 8 },
-  participant: { width: '48.7%', minHeight: 54, borderRadius: 18, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, paddingHorizontal: 9, flexDirection: 'row-reverse', alignItems: 'center', gap: 7 },
-  participantActive: { borderColor: '#CFC6F5', backgroundColor: '#FAF9FF' },
-  participantName: { fontFamily: F.semi, color: C.muted, fontSize: 10, textAlign: 'right' },
-  participantCopy: { flex: 1, alignItems: 'flex-end' },
-  participantUnits: { fontFamily: F.medium, color: C.muted, fontSize: 7, marginTop: 2 },
-  participantNameActive: { fontFamily: F.bold, color: C.ink },
-  participantCheck: { width: 20, height: 20, borderRadius: 8, backgroundColor: '#EEE9E3', alignItems: 'center', justifyContent: 'center' },
-  participantCheckActive: { backgroundColor: C.purple },
-  sheetFooter: { backgroundColor: C.paper, borderTopWidth: 1, borderTopColor: C.line, paddingHorizontal: 18, paddingVertical: 12 },
-  sheetFooterRow: { minHeight: 58, flexDirection: 'row', alignItems: 'center', gap: 12 },
-  footerReason: { fontFamily: F.semi, fontSize: 10, lineHeight: 18, color: C.coralInk, textAlign: 'right', marginBottom: 8 },
-  storyStepError: { fontFamily: F.semi, fontSize: 11, lineHeight: 20, color: C.debtInk, textAlign: 'right', marginTop: 12 },
-  footerPreview: { alignItems: 'flex-end', minWidth: 54 },
-  footerPreviewLabel: { fontFamily: F.medium, color: C.muted, fontSize: 8 },
-  footerPreviewValue: { fontFamily: F.bold, fontSize: 11, marginTop: 2 },
-  saveButton: { flex: 1, minHeight: 55, borderRadius: 18, backgroundColor: C.purple, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, shadowColor: C.purpleDark, shadowOpacity: 0.22, shadowRadius: 9, shadowOffset: { width: 0, height: 5 }, elevation: 5 },
-  saveButtonDisabled: { opacity: 0.38, shadowOpacity: 0 },
-  saveButtonText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 13 },
-  centeredBackdrop: { flex: 1, backgroundColor: 'rgba(28,22,48,0.45)', justifyContent: 'center', padding: 22 },
-  // Dialogs that hold form fields sit inside a ScrollView instead, so a tall
-  // form stays reachable with the keyboard open rather than being clipped.
-  centeredScroll: { flex: 1, backgroundColor: 'rgba(28,22,48,0.45)' },
-  centeredBackdropContent: { flexGrow: 1, justifyContent: 'center', padding: 22 },
-  dialog: { backgroundColor: C.canvas, borderRadius: 28, padding: 21, alignItems: 'center' },
-  dialogIcon: { width: 58, height: 58, borderRadius: 21, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center', marginBottom: 10 },
-  dialogTitle: { fontFamily: F.extra, fontSize: 19 },
-  dialogText: { fontFamily: F.medium, color: C.muted, fontSize: 11, lineHeight: 20, textAlign: 'center', marginTop: 4, marginBottom: 16 },
-  dialogActions: { flexDirection: 'row', gap: 9, marginTop: 12, width: '100%' },
-  dialogCancel: { flex: 1, minHeight: 50, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: C.paper, borderWidth: 1, borderColor: C.line },
-  dialogCancelText: { fontFamily: F.bold, color: C.muted, fontSize: 12 },
-  dialogAdd: { flex: 1.4, minHeight: 50, borderRadius: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: C.purple },
-  dialogAddText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 12 },
-  familyMemberLabel: { fontFamily: F.semi, color: C.mintDark, fontSize: 9 },
-  familyFixedBadge: { minHeight: 31, borderRadius: 11, backgroundColor: C.paper, paddingHorizontal: 9, flexDirection: 'row', alignItems: 'center', gap: 4 },
-  familyFixedText: { fontFamily: F.bold, color: C.mintDark, fontSize: 8 },
-  familyInputsContent: { gap: 8, paddingBottom: 3 },
-  familyInputRow: { minHeight: 57, borderRadius: 16, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, padding: 7, flexDirection: 'row-reverse', alignItems: 'center', gap: 8 },
-  familyInputLabel: { width: 59, fontFamily: F.bold, color: C.purple, fontSize: 9, textAlign: 'right' },
-  familyNameInput: { flex: 1, minHeight: 43, borderRadius: 12, backgroundColor: C.canvas, color: C.ink, paddingHorizontal: 11, fontFamily: F.semi, fontSize: 11, writingDirection: 'rtl' },
-  editFamilySection: { width: '100%', maxHeight: 300, marginTop: 13, gap: 8, alignItems: 'stretch' },
-  editFamilyFixedRow: { minHeight: 58, borderRadius: 16, backgroundColor: C.mintPale, borderWidth: 1, borderColor: '#BFE6D8', padding: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  editFamilyFixedCopy: { flex: 1, alignItems: 'flex-end' },
-  editFamilyFixedName: { fontFamily: F.extra, color: C.ink, fontSize: 11, marginTop: 2, textAlign: 'right' },
-  editFamilyInputsContent: { gap: 8, paddingBottom: 2 },
-  newMemberFamilySection: { width: '100%', marginTop: 12, gap: 7, alignItems: 'stretch' },
-  memberUnitsField: { width: '100%', minHeight: 68, borderRadius: 17, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, marginTop: 10, padding: 10, flexDirection: 'row-reverse', alignItems: 'center', gap: 10 },
-  memberUnitsFieldCopy: { flex: 1, alignItems: 'flex-end' },
-  memberUnitsInput: { width: 58, height: 48, borderRadius: 14, backgroundColor: C.purplePale, borderWidth: 1, borderColor: '#D7CEF8', fontFamily: F.extra, color: C.purple, fontSize: 18 },
-  familyInfoRow: { flexDirection: 'row-reverse', gap: 9, alignItems: 'flex-start', marginTop: 10 },
-  familyInfoBullet: { width: 21, height: 21, borderRadius: 7, alignItems: 'center', justifyContent: 'center', marginTop: 1 },
-  familyInfoText: { flex: 1, fontFamily: F.medium, fontSize: 11, color: C.ink, lineHeight: 20, textAlign: 'right' },
-  familyInfoButton: { alignSelf: 'stretch' },
-  familyInfoExample: { fontFamily: F.medium, fontSize: 10, color: C.muted, lineHeight: 19, textAlign: 'right', backgroundColor: C.canvas, borderRadius: 12, padding: 11, marginTop: 12 },
-  welcomeBrand: { height: 72, paddingHorizontal: 18, flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'space-between' },
-  welcomeBrandCopy: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  welcomeContent: { paddingHorizontal: 22, paddingBottom: 34, alignItems: 'center' },
-  storiesLoading: { flex: 1, paddingHorizontal: 28, alignItems: 'center', justifyContent: 'center' },
-  welcomeVisual: { width: '100%', height: 260, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
-  welcomeGlow: { position: 'absolute', width: 240, height: 240, borderRadius: 120, backgroundColor: C.purplePale },
-  welcomeMascot: { width: 245, height: 245 },
-  welcomeCopy: { alignItems: 'center', maxWidth: 390 },
-  welcomeTitle: { fontFamily: F.black, fontSize: 24, lineHeight: 39, textAlign: 'center' },
-  welcomeText: { fontFamily: F.medium, fontSize: 13, lineHeight: 24, color: C.muted, textAlign: 'center', marginTop: 8 },
-  primaryStoryButton: { width: '100%', minHeight: 59, marginTop: 25, borderRadius: 20, backgroundColor: C.purple, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, shadowColor: C.purpleDark, shadowOpacity: 0.22, shadowRadius: 11, shadowOffset: { width: 0, height: 6 }, elevation: 6 },
-  primaryStoryButtonText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 14 },
-  secondaryStoryButton: { width: '100%', minHeight: 53, marginTop: 10, borderRadius: 18, backgroundColor: C.paper, borderWidth: 1, borderColor: '#D9D1F5', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
-  secondaryStoryButtonText: { fontFamily: F.bold, color: C.purple, fontSize: 11 },
-  templatePreview: { width: '100%', flexDirection: 'row-reverse', flexWrap: 'wrap', gap: 8, marginTop: 18 },
-  templatePreviewItem: { width: '48.7%', minHeight: 48, borderRadius: 16, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, paddingHorizontal: 11, flexDirection: 'row-reverse', alignItems: 'center', gap: 7 },
-  templateEmoji: { fontSize: 20, writingDirection: 'ltr' },
-  templatePreviewText: { fontFamily: F.semi, fontSize: 10, color: C.muted },
-  storySheet: { backgroundColor: C.canvas, borderTopLeftRadius: 32, borderTopRightRadius: 32, overflow: 'hidden' },
-  storyForm: { padding: 20, paddingBottom: 32 },
-  storyTemplateGrid: { flexDirection: 'row-reverse', flexWrap: 'wrap', gap: 9 },
-  storyTemplate: { width: '48.6%', minHeight: 64, borderRadius: 18, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, paddingHorizontal: 11, flexDirection: 'row-reverse', alignItems: 'center', gap: 8, position: 'relative' },
-  storyTemplateActive: { borderWidth: 2, borderColor: C.purple, backgroundColor: '#FAF9FF' },
-  storyTemplateEmoji: { fontSize: 24, writingDirection: 'ltr' },
-  storyTemplateText: { flex: 1, fontFamily: F.semi, fontSize: 10, color: C.muted, textAlign: 'right' },
-  storyTemplateTextActive: { fontFamily: F.bold, color: C.purple },
-  storyTemplateCheck: { position: 'absolute', top: 6, left: 6, width: 18, height: 18, borderRadius: 7, backgroundColor: C.purple, alignItems: 'center', justifyContent: 'center' },
-  storyNameHelper: { fontFamily: F.medium, color: C.muted, fontSize: 10, lineHeight: 18, textAlign: 'right', marginTop: -4, marginBottom: 9 },
-  storyHelper: { fontFamily: F.medium, color: C.muted, fontSize: 9, lineHeight: 18, textAlign: 'right', marginTop: 12 },
-  createStoryButton: { minHeight: 55, borderRadius: 18, backgroundColor: C.purple, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 18 },
-  createStoryButtonGrow: { flex: 1, minHeight: 55, borderRadius: 18, backgroundColor: C.purple, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 10 },
-  splitHeaderCopy: { flex: 1 },
-  selectAllButton: { alignSelf: 'flex-end', minHeight: 44, borderRadius: 13, backgroundColor: C.purplePale, paddingHorizontal: 13, flexDirection: 'row-reverse', alignItems: 'center', gap: 6, marginTop: 9 },
-  selectAllText: { fontFamily: F.bold, fontSize: 11, color: C.purple },
-  peopleQuestion: { fontFamily: F.black, fontSize: 15, color: C.ink, textAlign: 'right', marginTop: 6, marginBottom: 2 },
-  shareModeTabs: { flexDirection: 'row-reverse', gap: 8, marginTop: 4 },
-  shareModeTab: { flex: 1, minHeight: 72, borderRadius: 17, borderWidth: 1.5, borderColor: C.line, backgroundColor: C.paper, paddingHorizontal: 11, paddingVertical: 10, justifyContent: 'center', gap: 3 },
-  shareModeTabActive: { borderColor: C.purple, backgroundColor: C.purplePale },
-  shareModeTabTitle: { fontFamily: F.bold, fontSize: 12, color: C.ink, textAlign: 'right' },
-  shareModeTabTitleActive: { color: C.purple },
-  shareModeTabHint: { fontFamily: F.medium, fontSize: 9, color: C.muted, lineHeight: 15, textAlign: 'right' },
-  peopleCard: { borderRadius: 18, backgroundColor: C.paper, borderWidth: 1.5, borderColor: C.line, padding: 10, gap: 8 },
-  peopleCardSelf: { backgroundColor: C.purplePale, borderColor: '#CFC4F4' },
-  peopleCardHead: { flexDirection: 'row-reverse', alignItems: 'center', gap: 9 },
-  peopleInitial: { alignItems: 'center', justifyContent: 'center' },
-  peopleInitialEmpty: { backgroundColor: 'transparent', borderWidth: 1.5, borderColor: '#D6CFE4', borderStyle: 'dashed' },
-  peopleInitialText: { fontFamily: F.black, color: '#FFFFFF', fontSize: 14 },
-  headNameInput: { flex: 1, minHeight: 44, borderRadius: 13, backgroundColor: C.canvas, color: C.ink, paddingHorizontal: 12, fontFamily: F.bold, fontSize: 13, writingDirection: 'rtl' },
-  selfRow: { flex: 1 },
-  subList: { gap: 7, paddingRight: 12, marginRight: 16, borderRightWidth: 2, borderRightColor: '#E3DCF6' },
-  subRow: { minHeight: 50, borderRadius: 13, backgroundColor: C.canvas, borderWidth: 1, borderColor: C.line, paddingHorizontal: 8, flexDirection: 'row-reverse', alignItems: 'center', gap: 7 },
-  subNameInput: { flex: 1, minHeight: 38, color: C.ink, paddingHorizontal: 4, fontFamily: F.semi, fontSize: 12, writingDirection: 'rtl' },
-  subRemove: { width: 36, height: 36, borderRadius: 11, backgroundColor: C.debtPale, alignItems: 'center', justifyContent: 'center' },
-  addSubButton: { minHeight: 44, borderRadius: 13, backgroundColor: C.purplePale, flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'center', gap: 6, paddingHorizontal: 10 },
-  addSubText: { fontFamily: F.bold, fontSize: 11, color: C.purple },
-  peopleList: { gap: 8, marginTop: 14 },
-  selfRowName: { fontFamily: F.bold, fontSize: 12, color: C.ink, textAlign: 'right' },
-  peopleIntro: { flexDirection: 'row-reverse', gap: 10, borderRadius: 18, backgroundColor: C.purplePale, padding: 14, marginTop: 4 },
-  peopleIntroText: { fontFamily: F.medium, fontSize: 10, color: C.muted, lineHeight: 19, textAlign: 'right' },
-  companionRemove: { width: 44, height: 44, borderRadius: 12, backgroundColor: C.debtPale, alignItems: 'center', justifyContent: 'center' },
-  addCompanionButton: { minHeight: 48, borderRadius: 16, borderWidth: 1.5, borderColor: '#D7CEF8', backgroundColor: C.purplePale, flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'center', gap: 7, marginTop: 10 },
-  addCompanionText: { fontFamily: F.bold, fontSize: 12, color: C.purple },
-  storyStepActions: { flexDirection: 'row-reverse', alignItems: 'stretch', gap: 9, marginTop: 18 },
-  storyBackButton: { minHeight: 55, borderRadius: 18, borderWidth: 1, borderColor: C.line, backgroundColor: C.paper, flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'center', gap: 6, paddingHorizontal: 13 },
-  storyBackText: { fontFamily: F.bold, fontSize: 11, color: C.purple },
-  removeMemberButton: { width: '100%', minHeight: 44, borderRadius: 14, flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'center', gap: 7, marginTop: 12, backgroundColor: C.debtPale },
-  removeMemberText: { fontFamily: F.bold, fontSize: 11, color: C.debt },
-  loneMemberNotice: { borderRadius: 20, backgroundColor: C.purplePale, padding: 16, gap: 7, marginTop: 13 },
-  loneMemberTitle: { fontFamily: F.bold, fontSize: 12, color: C.ink, textAlign: 'right' },
-  loneMemberText: { fontFamily: F.medium, fontSize: 10, color: C.muted, lineHeight: 19, textAlign: 'right' },
-  loneMemberActions: { flexDirection: 'row-reverse', gap: 8, marginTop: 4 },
-  loneMemberButton: { flex: 1, minHeight: 48, borderRadius: 16, backgroundColor: C.purple, flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'center', gap: 7 },
-  loneMemberSecondary: { flex: 1, minHeight: 48, borderRadius: 16, backgroundColor: C.paper, borderWidth: 1.5, borderColor: '#D7CEF8', flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'center', gap: 6 },
-  loneMemberSecondaryText: { fontFamily: F.bold, fontSize: 11, color: C.purple },
-  loneMemberButtonText: { fontFamily: F.bold, fontSize: 12, color: '#FFFFFF' },
-  inlineEmpty: { padding: 22, borderRadius: 23, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, alignItems: 'center' },
-  inlineEmptyTitle: { fontFamily: F.extra, fontSize: 15 },
-  inlineEmptyText: { fontFamily: F.medium, fontSize: 10, color: C.muted, textAlign: 'center', marginTop: 4 },
-  inlineEmptyButton: { minHeight: 44, marginTop: 14, borderRadius: 15, backgroundColor: C.coral, paddingHorizontal: 15, flexDirection: 'row', alignItems: 'center', gap: 6 },
-  inlineEmptyButtonText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 10 },
-  splitDisclosure: { minHeight: 44, alignItems: 'flex-end', justifyContent: 'center', marginTop: 14 },
-  splitDisclosureText: { fontFamily: F.bold, fontSize: 11, color: C.purple, textDecorationLine: 'underline' },
-  splitModeRow: { flexDirection: 'row-reverse', gap: 7 },
-  splitModeButton: { flex: 1, minHeight: 44, borderRadius: 15, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 5 },
-  splitModeButtonActive: { backgroundColor: C.purplePale, borderColor: C.purple },
-  splitModeText: { fontFamily: F.semi, color: C.muted, fontSize: 10 },
-  splitModeTextActive: { fontFamily: F.bold, color: C.purple },
-  personNameChips: { flexDirection: 'row-reverse', flexWrap: 'wrap', gap: 7, marginTop: 10 },
-  personNameChip: { minHeight: 44, borderRadius: 14, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, paddingHorizontal: 11, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5 },
-  personNameChipActive: { backgroundColor: C.purple, borderColor: C.purple },
-  personNameChipText: { fontFamily: F.semi, color: C.muted, fontSize: 9 },
-  personNameChipTextActive: { fontFamily: F.bold, color: '#FFFFFF' },
-  householdAccountsList: { gap: 9 },
-  householdAccountCard: { borderRadius: 19, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, padding: 11 },
-  householdAccountHead: { flexDirection: 'row-reverse', alignItems: 'center', gap: 9 },
-  householdAccountCopy: { flex: 1, alignItems: 'flex-end' },
-  householdAccountName: { fontFamily: F.bold, fontSize: 11, textAlign: 'right' },
-  householdAccountHint: { fontFamily: F.medium, color: C.muted, fontSize: 8, marginTop: 2, textAlign: 'right' },
-  householdShareGroup: { borderRadius: 20, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, padding: 11, gap: 8 },
-  personShareRow: { minHeight: 68, borderRadius: 15, backgroundColor: C.canvas, padding: 8, flexDirection: 'row-reverse', alignItems: 'center', gap: 8 },
-  personShareIdentity: { width: 86, flexDirection: 'row-reverse', alignItems: 'center', gap: 6 },
-  personMiniAvatar: { width: 31, height: 31, borderRadius: 11, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center' },
-  personMiniAvatarText: { fontFamily: F.extra, color: C.purple, fontSize: 11 },
-  personShareName: { flex: 1, fontFamily: F.bold, fontSize: 9, textAlign: 'right' },
-  householdNamesField: { marginTop: 13, alignItems: 'flex-end' },
-  householdNamesInput: { width: '100%', minHeight: 72, paddingTop: 12, marginTop: 8, textAlignVertical: 'top' },
-  shareList: { gap: 9, marginTop: 12 },
-  shareRow: { minHeight: 70, borderRadius: 19, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, padding: 10, flexDirection: 'row-reverse', alignItems: 'center', gap: 9 },
-  shareMember: { width: 82, flexDirection: 'row-reverse', alignItems: 'center', gap: 7 },
-  shareMemberName: { flex: 1, fontFamily: F.bold, fontSize: 10, textAlign: 'right' },
-  shareFields: { flex: 1, gap: 6 },
-  itemLabelInput: { minHeight: 35, borderRadius: 11, backgroundColor: C.canvas, paddingHorizontal: 10, fontFamily: F.medium, fontSize: 9, color: C.ink, writingDirection: 'rtl' },
-  shareAmountWrap: { minHeight: 38, borderRadius: 11, backgroundColor: C.canvas, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 9 },
-  shareUnit: { fontFamily: F.semi, color: C.muted, fontSize: 8 },
-  shareAmountInput: { flex: 1, fontFamily: F.bold, fontSize: 12, color: C.ink, paddingHorizontal: 7, writingDirection: 'rtl' },
-  shareTotal: { minHeight: 48, borderRadius: 15, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderWidth: 1 },
-  shareTotalValid: { backgroundColor: C.mintPale, borderColor: '#A9DEC9' },
-  shareTotalInvalid: { backgroundColor: C.debtPale, borderColor: '#F2C4CD' },
-  shareTotalLabel: { fontFamily: F.semi, fontSize: 9, color: C.muted },
-  shareTotalValue: { fontFamily: F.bold, fontSize: 10 },
-  storySwitcherCard: { maxHeight: '78%', backgroundColor: C.canvas, borderRadius: 29, padding: 18, width: '100%' },
-  switcherHeader: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  switcherHeaderCopy: { flex: 1, alignItems: 'flex-end' },
-  dialogTextCompact: { fontFamily: F.medium, color: C.muted, fontSize: 10, textAlign: 'right', marginTop: 2 },
-  storyList: { marginTop: 16 },
-  storyListContent: { gap: 9, paddingBottom: 4 },
-  storyListItem: { minHeight: 77, borderRadius: 20, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, padding: 11, flexDirection: 'row-reverse', alignItems: 'center', gap: 10 },
-  storyListItemActive: { backgroundColor: '#FAF9FF', borderWidth: 2, borderColor: C.purple },
-  storyListEmoji: { width: 48, height: 48, borderRadius: 17, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center' },
-  storyListCopy: { flex: 1, alignItems: 'flex-end' },
-  storyListNameRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  storyListName: { fontFamily: F.extra, fontSize: 13 },
-  storyListMeta: { fontFamily: F.medium, color: C.muted, fontSize: 8, marginTop: 4, textAlign: 'right' },
-  activeStoryBadge: { backgroundColor: C.mintPale, borderRadius: 8, paddingHorizontal: 6, paddingVertical: 3 },
-  activeStoryBadgeText: { fontFamily: F.bold, color: C.mintDark, fontSize: 7 },
-  newStoryFromSwitcher: { minHeight: 55, borderRadius: 18, backgroundColor: C.purple, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, marginTop: 15 },
-  newStoryFromSwitcherText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 12 },
-  accountPage: { gap: 14 },
-  adPanel: { marginTop: 12, borderRadius: 18, borderWidth: 1, borderColor: C.line, backgroundColor: C.paper, padding: 14 },
-  adPanelHead: { flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'space-between', marginBottom: 9 },
-  adPanelTitle: { fontFamily: F.extra, fontSize: 12 },
-  adPanelRow: { fontFamily: F.medium, fontSize: 11, color: C.ink, textAlign: 'right', lineHeight: 20 },
-  adPanelError: { fontFamily: F.regular, fontSize: 10, color: C.debt, textAlign: 'left', writingDirection: 'ltr', lineHeight: 17, backgroundColor: C.debtPale, borderRadius: 10, padding: 8, marginTop: 4, marginBottom: 4 },
-  adPanelHint: { fontFamily: F.medium, fontSize: 9, color: C.muted, textAlign: 'right', lineHeight: 16, marginTop: 6 },
-  adPanelButton: { minHeight: 40, borderRadius: 12, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center', marginTop: 10 },
-  adPanelButtonText: { fontFamily: F.bold, fontSize: 11, color: C.purpleDark },
-  accountHero: { minHeight: 128, borderRadius: 27, backgroundColor: C.purple, padding: 19, flexDirection: 'row-reverse', alignItems: 'center', gap: 13 },
-  accountHeroIcon: { width: 64, height: 64, borderRadius: 23, backgroundColor: 'rgba(255,255,255,0.18)', alignItems: 'center', justifyContent: 'center' },
-  accountHeroCopy: { flex: 1, alignItems: 'flex-end' },
-  accountTitle: { fontFamily: F.black, fontSize: 23, color: '#FFFFFF' },
-  accountSubtitle: { fontFamily: F.medium, color: '#E9E5FF', fontSize: 9, textAlign: 'right', lineHeight: 18, marginTop: 4 },
-  accountCard: { borderRadius: 24, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, padding: 17 },
-  accountSectionTitle: { fontFamily: F.extra, fontSize: 15, textAlign: 'right', marginBottom: 16 },
-  accountLabel: { fontFamily: F.bold, color: C.ink, fontSize: 10, textAlign: 'right', marginBottom: 7 },
-  requiredMark: { color: C.debt },
-  optionalMark: { color: C.muted, fontFamily: F.medium, fontSize: 8 },
-  accountInput: { minHeight: 54, borderRadius: 16, backgroundColor: C.canvas, borderWidth: 1, borderColor: C.line, color: C.ink, fontFamily: F.semi, fontSize: 12, paddingHorizontal: 14, marginBottom: 15, writingDirection: 'rtl' },
-  accountCardInput: { letterSpacing: 1.5, writingDirection: 'ltr' },
-  readonlyField: { minHeight: 58, borderRadius: 16, backgroundColor: '#F8F6F3', paddingHorizontal: 14, paddingVertical: 9, alignItems: 'flex-end', marginBottom: 15 },
-  phoneLinkBox: { borderRadius: 18, borderWidth: 1, borderColor: '#E0D6F5', backgroundColor: C.purplePale, padding: 14, marginBottom: 15 },
-  phoneLinkTitle: { fontFamily: F.extra, fontSize: 12, textAlign: 'right' },
-  phoneLinkText: { fontFamily: F.medium, fontSize: 10, color: C.muted, lineHeight: 18, textAlign: 'right', marginTop: 3 },
-  phoneLinkInput: { minHeight: 50, borderRadius: 14, borderWidth: 1, borderColor: C.line, backgroundColor: C.paper, fontFamily: F.bold, fontSize: 16, color: C.ink, writingDirection: 'ltr', marginTop: 11 },
-  phoneOtpInput: { fontSize: 21, letterSpacing: 8 },
-  phoneLinkTimer: { fontFamily: F.semi, fontSize: 10, color: C.muted, textAlign: 'center', marginTop: 8 },
-  phoneLinkButton: { minHeight: 46, borderRadius: 14, backgroundColor: C.purple, alignItems: 'center', justifyContent: 'center', marginTop: 10 },
-  phoneLinkButtonText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 12 },
-  phoneLinkActions: { flexDirection: 'row-reverse', justifyContent: 'space-between', marginTop: 11 },
-  phoneLinkSecondary: { fontFamily: F.bold, fontSize: 11, color: C.purple },
-  readonlyValue: { fontFamily: F.bold, fontSize: 12, color: C.ink, writingDirection: 'ltr' },
-  readonlyHint: { fontFamily: F.medium, color: C.muted, fontSize: 8, marginTop: 4, textAlign: 'right' },
-  accountHint: { fontFamily: F.medium, color: C.muted, fontSize: 8, textAlign: 'right', lineHeight: 16, marginTop: -7, marginBottom: 14 },
-  accountError: { fontFamily: F.semi, color: C.debtInk, backgroundColor: C.debtPale, padding: 10, borderRadius: 13, fontSize: 9, textAlign: 'right', marginBottom: 11 },
-  accountSaveButton: { minHeight: 53, borderRadius: 17, backgroundColor: C.purple, alignItems: 'center', justifyContent: 'center' },
-  accountSaveText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 12 },
-  accountLogoutButton: { minHeight: 54, borderRadius: 18, borderWidth: 1, borderColor: '#F1C7CE', backgroundColor: '#FFF8F8', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7 },
-  versionLine: { fontFamily: F.medium, fontSize: 11, color: C.faint, textAlign: 'center', marginTop: 14 },
-  accountLogoutText: { fontFamily: F.bold, color: C.debt, fontSize: 11 },
-  dashboardHero: { minHeight: 142, borderRadius: 27, backgroundColor: C.purplePale, borderWidth: 1, borderColor: '#DCD4FA', padding: 18, flexDirection: 'row-reverse', alignItems: 'center', gap: 13 },
-  dashboardHeroIcon: { width: 62, height: 62, borderRadius: 22, backgroundColor: C.paper, alignItems: 'center', justifyContent: 'center', transform: [{ rotate: '-4deg' }] },
-  dashboardHeroCopy: { flex: 1, alignItems: 'flex-end' },
-  dashboardEyebrow: { fontFamily: F.semi, color: C.purple, fontSize: 9 },
-  dashboardTitle: { fontFamily: F.black, fontSize: 23, marginTop: 2 },
-  dashboardText: { fontFamily: F.medium, color: C.muted, fontSize: 9, lineHeight: 18, textAlign: 'right', marginTop: 3 },
-  dashboardNewStory: { minHeight: 54, borderRadius: 18, backgroundColor: C.purple, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, marginTop: 13 },
-  dashboardNewStoryText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 12 },
-  dashboardActions: { gap: 8, marginBottom: 4 },
-  dashboardJoinStory: { minHeight: 48, borderRadius: 17, backgroundColor: C.paper, borderWidth: 1, borderColor: '#D9D1F5', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7 },
-  dashboardJoinStoryText: { fontFamily: F.bold, color: C.purple, fontSize: 11 },
-  dashboardSectionHead: { marginTop: 26, marginBottom: 11, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  ongoingCount: { minWidth: 29, height: 29, paddingHorizontal: 7, borderRadius: 11, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center' },
-  ongoingCountText: { fontFamily: F.extra, color: C.purple, fontSize: 10 },
-  completedCount: { minWidth: 29, height: 29, paddingHorizontal: 7, borderRadius: 11, backgroundColor: C.mintPale, alignItems: 'center', justifyContent: 'center' },
-  completedCountText: { fontFamily: F.extra, color: C.mintDark, fontSize: 10 },
-  dashboardStoryList: { gap: 9 },
-  dashboardStoryCard: { minHeight: 91, borderRadius: 22, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, padding: 12, flexDirection: 'row-reverse', alignItems: 'center', gap: 10 },
-  dashboardStoryCardCompleted: { backgroundColor: '#FBFCFB' },
-  dashboardStoryEmoji: { width: 55, height: 55, borderRadius: 19, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center' },
-  dashboardStoryEmojiCompleted: { backgroundColor: C.mintPale },
-  dashboardStoryEmojiText: { fontSize: 27, writingDirection: 'ltr' },
-  dashboardStoryCopy: { flex: 1, alignItems: 'flex-end' },
-  dashboardStoryTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  dashboardStoryTitle: { fontFamily: F.extra, fontSize: 14 },
-  dashboardStoryMeta: { fontFamily: F.medium, color: C.muted, fontSize: 8, marginTop: 3 },
-  dashboardStoryTotal: { fontFamily: F.bold, fontSize: 10, marginTop: 5 },
-  completedBadge: { minHeight: 25, borderRadius: 9, paddingHorizontal: 7, backgroundColor: C.mintPale, flexDirection: 'row', alignItems: 'center', gap: 3 },
-  completedBadgeText: { fontFamily: F.bold, color: C.mintDark, fontSize: 7 },
-  finishStoryButton: { minHeight: 72, borderRadius: 20, borderWidth: 1, borderColor: '#BFE9DA', backgroundColor: C.mintPale, marginTop: 20, padding: 13, flexDirection: 'row-reverse', alignItems: 'center', gap: 10 },
-  deleteStoryButton: { minHeight: 66, borderRadius: 20, borderWidth: 1, borderColor: '#F2C4CD', backgroundColor: C.paper, marginTop: 10, padding: 13, flexDirection: 'row-reverse', alignItems: 'center', gap: 10 },
-  deleteStoryTitle: { fontFamily: F.extra, color: C.debt, fontSize: 12 },
-  finishStoryCopy: { flex: 1, alignItems: 'flex-end' },
-  finishStoryTitle: { fontFamily: F.extra, color: C.mintDark, fontSize: 13 },
-  finishStoryText: { fontFamily: F.medium, color: C.muted, fontSize: 8, marginTop: 3 },
-  finishedNotice: { minHeight: 72, borderRadius: 20, borderWidth: 1, borderColor: '#BDE5D7', backgroundColor: C.mintPale, marginTop: 20, padding: 13, flexDirection: 'row-reverse', alignItems: 'center', gap: 10 },
-  finishedNoticeIcon: { width: 42, height: 42, borderRadius: 15, backgroundColor: C.paper, alignItems: 'center', justifyContent: 'center' },
-  finishedNoticeCopy: { flex: 1, alignItems: 'flex-end' },
-  finishedNoticeTitle: { fontFamily: F.extra, color: C.mintDark, fontSize: 13 },
-  finishedNoticeText: { fontFamily: F.medium, color: C.muted, fontSize: 8, marginTop: 3, textAlign: 'right' },
-  finishDialog: { backgroundColor: C.canvas, borderRadius: 29, padding: 21, alignItems: 'center', width: '100%' },
-  finishDialogIcon: { width: 64, height: 64, borderRadius: 23, backgroundColor: C.mintPale, alignItems: 'center', justifyContent: 'center', marginBottom: 11 },
-  finishDialogText: { fontFamily: F.medium, color: C.muted, fontSize: 10, lineHeight: 20, textAlign: 'center', marginTop: 6 },
-  finishSummaryRow: { width: '100%', minHeight: 69, borderRadius: 18, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, flexDirection: 'row-reverse', alignItems: 'center', marginTop: 15 },
-  finishSummaryItem: { flex: 1, alignItems: 'center' },
-  finishSummaryLabel: { fontFamily: F.medium, color: C.muted, fontSize: 8 },
-  finishSummaryValue: { fontFamily: F.extra, fontSize: 11, marginTop: 4 },
-  finishSummaryDivider: { width: 1, height: 36, backgroundColor: C.line },
-  finishWarning: { width: '100%', borderRadius: 14, backgroundColor: C.yellowPale, padding: 10, marginTop: 10 },
-  finishWarningText: { fontFamily: F.medium, color: '#806018', fontSize: 8, lineHeight: 16, textAlign: 'center' },
-  finishConfirmButton: { flex: 1.55, minHeight: 50, borderRadius: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: C.debt },
-  deleteConfirmButton: { flex: 1.55, minHeight: 50, borderRadius: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: C.debt },
-  deleteDialogIcon: { width: 64, height: 64, borderRadius: 23, backgroundColor: C.debtPale, alignItems: 'center', justifyContent: 'center', marginBottom: 11 },
-  deleteWarning: { width: '100%', borderRadius: 14, backgroundColor: C.debtPale, padding: 10, marginTop: 12 },
-  deleteWarningText: { fontFamily: F.bold, color: C.debt, fontSize: 9, textAlign: 'center' },
-  readonlyInput: { backgroundColor: '#F1ECE6', color: C.muted },
-  notificationBadge: { position: 'absolute', top: -4, right: -4, minWidth: 20, height: 20, borderRadius: 8, paddingHorizontal: 4, backgroundColor: C.coral, borderWidth: 2, borderColor: C.canvas, alignItems: 'center', justifyContent: 'center' },
-  notificationBadgeText: { fontFamily: F.extra, color: '#FFFFFF', fontSize: 7, writingDirection: 'ltr' },
-  notificationsCard: { maxHeight: '82%', minHeight: 360, backgroundColor: C.canvas, borderRadius: 29, padding: 18, width: '100%' },
-  notificationHeaderIcon: { width: 43, height: 43, borderRadius: 15, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center' },
-  notificationsList: { marginTop: 16 },
-  notificationsListContent: { gap: 9, paddingBottom: 4 },
-  notificationItem: { minHeight: 103, borderRadius: 21, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, padding: 11, flexDirection: 'row-reverse', alignItems: 'center', gap: 9 },
-  notificationTypeIcon: { width: 45, height: 45, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
-  notificationCreditIcon: { backgroundColor: C.mintPale },
-  notificationDebtIcon: { backgroundColor: C.debtPale, transform: [{ rotate: '180deg' }] },
-  notificationItemCopy: { flex: 1, alignItems: 'flex-end' },
-  notificationItemTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
-  notificationItemTitle: { flex: 1, fontFamily: F.bold, fontSize: 10, textAlign: 'right' },
-  notificationTypeBadge: { borderRadius: 8, paddingHorizontal: 6, paddingVertical: 3 },
-  notificationCreditBadge: { backgroundColor: C.mintPale },
-  notificationDebtBadge: { backgroundColor: C.debtPale },
-  notificationTypeText: { fontFamily: F.bold, fontSize: 7 },
-  notificationItemAmount: { fontFamily: F.extra, fontSize: 13, marginTop: 5 },
-  notificationItemStory: { fontFamily: F.medium, color: C.muted, fontSize: 8, marginTop: 3 },
-  notificationsEmpty: { alignItems: 'center', paddingVertical: 22 },
-  notificationsEmptyMascot: { width: 130, height: 130 },
-  expenseDetailsCard: { maxHeight: '82%', minHeight: 360, backgroundColor: C.canvas, borderRadius: 29, padding: 18, width: '100%' },
-  expenseDetailsTotal: { minHeight: 76, borderRadius: 20, backgroundColor: C.purplePale, borderWidth: 1, borderColor: '#DCD4FA', alignItems: 'center', justifyContent: 'center', marginTop: 16 },
-  expenseDetailsTotalLabel: { fontFamily: F.medium, color: C.purple, fontSize: 9 },
-  expenseDetailsTotalValue: { fontFamily: F.black, fontSize: 21, marginTop: 3 },
-  expenseDetailsSectionTitle: { fontFamily: F.extra, fontSize: 13, textAlign: 'right', marginTop: 17, marginBottom: 9 },
-  expenseAllocationsList: { maxHeight: 285 },
-  expenseAllocationsContent: { gap: 8 },
-  expenseAllocationRow: { minHeight: 59, borderRadius: 17, backgroundColor: C.paper, borderWidth: 1, borderColor: C.line, padding: 9, flexDirection: 'row-reverse', alignItems: 'center', gap: 8 },
-  expenseAllocationCopy: { flex: 1, alignItems: 'flex-end' },
-  expenseAllocationName: { fontFamily: F.bold, fontSize: 10 },
-  expenseAllocationLabel: { fontFamily: F.medium, color: C.muted, fontSize: 8, marginTop: 2 },
-  expenseAllocationAmount: { fontFamily: F.extra, fontSize: 10 },
-  cardPrompt: { backgroundColor: C.paper, borderRadius: 24, borderWidth: 1, borderColor: '#E0D6F5', padding: 17, marginBottom: 16 },
-  cardPromptHead: { flexDirection: 'row-reverse', alignItems: 'flex-start', gap: 11 },
-  cardPromptIcon: { width: 42, height: 42, borderRadius: 15, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center' },
-  cardPromptCopy: { flex: 1, alignItems: 'flex-end' },
-  cardPromptTitle: { fontFamily: F.extra, fontSize: 14, textAlign: 'right' },
-  cardPromptText: { fontFamily: F.medium, fontSize: 11, color: C.muted, lineHeight: 19, textAlign: 'right', marginTop: 3 },
-  cardPromptInput: { minHeight: 52, borderRadius: 16, borderWidth: 1, borderColor: C.line, backgroundColor: C.canvas, fontFamily: F.bold, fontSize: 17, letterSpacing: 2, color: C.ink, writingDirection: 'ltr', marginTop: 13 },
-  cardPromptButton: { minHeight: 50, borderRadius: 16, backgroundColor: C.purple, flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'center', gap: 7, marginTop: 10 },
-  cardPromptButtonText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 13 },
-  cardPromptHint: { fontFamily: F.medium, fontSize: 9, color: C.muted, textAlign: 'right', lineHeight: 16, marginTop: 9 },
-  transferCardRow: { flexDirection: 'row-reverse', alignItems: 'center', gap: 10, backgroundColor: C.purplePale, borderRadius: 16, paddingHorizontal: 12, paddingVertical: 10, marginBottom: 11 },
-  transferCardCopyIcon: { width: 32, height: 32, borderRadius: 12, backgroundColor: C.paper, alignItems: 'center', justifyContent: 'center' },
-  transferCardCopy: { flex: 1, alignItems: 'flex-end' },
-  transferCardLabel: { fontFamily: F.semi, fontSize: 9, color: C.muted },
-  transferCardNumber: { fontFamily: F.bold, fontSize: 15, color: C.purpleDark, writingDirection: 'ltr', letterSpacing: 1, marginTop: 2 },
-  transferCardMissing: { backgroundColor: C.canvas, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9, marginBottom: 11 },
-  transferCardMissingText: { fontFamily: F.medium, fontSize: 10, color: C.muted, textAlign: 'right', lineHeight: 17 },
-  expenseAuthorRow: { flexDirection: 'row-reverse', alignItems: 'center', gap: 8, marginTop: 14, paddingTop: 13, borderTopWidth: 1, borderTopColor: C.line },
-  expenseAuthorIcon: { width: 28, height: 28, borderRadius: 10, backgroundColor: C.purplePale, alignItems: 'center', justifyContent: 'center' },
-  expenseAuthorText: { flex: 1, fontFamily: F.semi, fontSize: 11, color: C.muted, textAlign: 'right' },
-  expenseOwnerActions: { flexDirection: 'row', gap: 9, marginTop: 12 },
-  expenseEditButton: { flex: 1.4, minHeight: 48, borderRadius: 16, backgroundColor: C.purple, flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'center', gap: 7 },
-  expenseEditText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 12 },
-  expenseDeleteButton: { flex: 1, minHeight: 48, borderRadius: 16, backgroundColor: C.debtPale, borderWidth: 1, borderColor: '#F3C9D2', flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'center', gap: 6 },
-  expenseDeleteText: { fontFamily: F.bold, color: C.debt, fontSize: 12 },
-  expenseOwnerHint: { fontFamily: F.medium, fontSize: 10, color: C.muted, textAlign: 'right', marginTop: 9, lineHeight: 18 },
-  expenseDetailsCloseButton: { minHeight: 50, borderRadius: 16, backgroundColor: C.ink, alignItems: 'center', justifyContent: 'center', marginTop: 15 },
-  expenseDetailsCloseText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 11 },
-  memberModeTabs: { width: '100%', flexDirection: 'row-reverse', backgroundColor: C.purplePale, borderRadius: 15, padding: 4, marginVertical: 12 },
-  memberModeTab: { flex: 1, minHeight: 44, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
-  memberModeTabActive: { backgroundColor: C.paper, shadowColor: C.purpleDark, shadowOpacity: 0.12, shadowRadius: 5, shadowOffset: { width: 0, height: 2 } },
-  memberModeTabDisabled: { opacity: 0.42 },
-  memberModeTabText: { fontFamily: F.semi, color: C.muted, fontSize: 9 },
-  memberModeTabTextActive: { fontFamily: F.bold, color: C.purple, fontSize: 9 },
-  inviteCodeCard: { width: '100%', borderRadius: 18, backgroundColor: C.purplePale, borderWidth: 1, borderColor: '#D9D1F5', padding: 16, alignItems: 'center', marginVertical: 8 },
-  inviteCodeLabel: { fontFamily: F.medium, color: C.muted, fontSize: 9 },
-  inviteCodeValue: { fontFamily: F.black, color: C.purpleDark, fontSize: 25, letterSpacing: 5, writingDirection: 'ltr', marginTop: 5 },
-  inviteActions: { width: '100%', flexDirection: 'row', gap: 8, marginTop: 8 },
-  inviteSecondaryButton: { flex: 1, minHeight: 49, borderRadius: 15, borderWidth: 1, borderColor: '#D9D1F5', backgroundColor: C.paper, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
-  inviteSecondaryText: { fontFamily: F.bold, color: C.purple, fontSize: 9 },
-  invitePrimaryButton: { flex: 1.2, minHeight: 49, borderRadius: 15, backgroundColor: C.purple, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
-  invitePrimaryText: { fontFamily: F.bold, color: '#FFFFFF', fontSize: 9 },
-  inviteCloseButton: { width: '100%', minHeight: 45, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginTop: 8 },
-  joinCodeInput: { fontFamily: F.black, fontSize: 19, letterSpacing: 4, writingDirection: 'ltr' },
-});
-
 export default function App() {
   // Started at the root rather than inside DongoApp: AuthGate renders the
   // sign-in screens, and a session that only begins after sign-in cannot
   // show how many people never get that far.
-  useEffect(() => { startAnalytics(); }, []);
+  useEffect(() => { startAnalytics(); track('app_opened'); }, []);
 
   return (
     <SafeAreaProvider>

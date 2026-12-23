@@ -86,7 +86,7 @@ DATASETS = {
 # src/analytics.d.ts; keeping them here means a renamed event shows up as a
 # milestone nobody reaches rather than silently vanishing from the report.
 MILESTONES = [
-    ('اپ را باز کرد (از onboarding رد شد)', lambda e: True),
+    ('اپ را باز کرد (از onboarding رد شد)', lambda e: e == "tab_opened"),
     ('ماجرا ساخت یا به ماجرا پیوست', lambda e: e in ('story_created', 'story_joined')),
     ('خرج ثبت کرد', lambda e: e == 'expense_added'),
     ('تسویه را ثبت کرد', lambda e: e == 'transfer_marked_paid'),
@@ -225,8 +225,12 @@ def params_of(row):
     try:
         data = json.loads(raw)
     except ValueError:
-        return raw[:90]
-    return ' '.join(f'{k}={v}' for k, v in data.items())[:90]
+        return '[unreadable]'
+    if not isinstance(data, dict):
+        return ''
+    safe = {'action', 'sheet', 'tab', 'stage', 'split', 'category', 'outcome', 'format', 'mode', 'where', 'view'}
+    return ' '.join(f'{k}={v}' for k, v in data.items()
+                    if k in safe and isinstance(v, str) and v.isascii() and v.replace('_', '').isalpha())[:90]
 
 
 def command_report(args):
@@ -243,30 +247,30 @@ def command_report(args):
         if device and when:
             by_device[device].append((when, row.get('event_name', '?'), params_of(row)))
     for timeline in by_device.values():
-        timeline.sort()
+        timeline.sort(key=lambda event: event[0])
 
     installed = {pick(r, 'appmetrica_device_id') for r in installs} - {''}
     launched = {pick(r, 'appmetrica_device_id') for r in sessions} - {''}
-    acted = set(by_device)
+    acted = {device for device, timeline in by_device.items() if any(name == 'tab_opened' for _, name, _ in timeline)}
 
     if args.user:
         print_timeline(args.user, by_device.get(args.user, []))
         return
 
     print('=' * 68)
-    print('  ONBOARDING — جایی که هیچ رویدادی نداریم')
+    print('  ورود و مشاهدهٔ اولین صفحه')
     print('=' * 68)
     print(f'  نصب کرد                        {len(installed):>4}')
     print(f'  اپ را دست‌کم یک بار باز کرد     {len(launched or acted):>4}')
-    print(f'  از AuthGate رد شد (رویداد داد) {len(acted):>4}')
+    print(f'  صفحهٔ اصلی را دید {len(acted):>4}')
     lost = (launched or installed) - acted
     if lost:
-        print(f'\n  ⚠  {len(lost)} نفر اپ را باز کردند و هیچ رویدادی نفرستادند.')
-        print('     یعنی پشت صفحهٔ ورود ماندند — anonymous sign-in یا پیامک.')
+        print(f'\n  ⚠  {len(lost)} دستگاه بدون رویداد نمایش صفحه.')
+        print('     علت از نبود رویداد به تنهایی مشخص نیست.')
 
     print()
     print('=' * 68)
-    print('  مسیر تا هدف اپ (هر نفر یک بار شمرده می‌شود)')
+    print('  پوشش مستقل فعالیت‌ها به تفکیک دستگاه، بدون شرط ترتیب')
     print('=' * 68)
     base = len(acted) or 1
     for label, matches in MILESTONES:
@@ -276,7 +280,23 @@ def command_report(args):
 
     print()
     print('=' * 68)
-    print('  آخرین کاری که هر نفر کرد و بعد دیگر برنگشت')
+    print('  مسیر ترتیبی در همین بازه، به تفکیک دستگاه (ممکن است چند گروه باشد)')
+    print('=' * 68)
+    steps = MILESTONES[:3] + [('تسویه را دید', lambda e: e == 'settlement_viewed'), MILESTONES[3]]
+    counts = [0] * len(steps)
+    for timeline in by_device.values():
+        pos = 0
+        for _, name, _ in timeline:
+            if steps[pos][1](name):
+                counts[pos] += 1
+                pos += 1
+                if pos == len(steps):
+                    break
+    for (label, _), n in zip(steps, counts):
+        print(f'  {n:>3}  {label}')
+    print()
+    print('=' * 68)
+    print('  آخرین کاری که هر دستگاه در بازهٔ گزارش انجام داد')
     print('=' * 68)
     endings = collections.Counter(t[-1][1] for t in by_device.values() if t)
     for name, count in endings.most_common():

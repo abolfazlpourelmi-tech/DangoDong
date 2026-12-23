@@ -89,3 +89,18 @@ begin
     create role authenticated;
   end if;
 end $$;
+
+-- Local stand-ins for hosted RPCs. The real hosted implementations are not in Git.
+create function public.create_story(story_name text, story_template text, owner_share_units integer)
+returns uuid language plpgsql as $$
+declare sid uuid;
+begin
+  insert into public.stories(name,template,owner_id) values(story_name,story_template,auth.uid()) returning id into sid;
+  insert into public.story_members(story_id,user_id,share_units) values(sid,auth.uid(),owner_share_units);
+  return sid;
+end $$;
+create function public.add_guest_member(target_story_id uuid,guest_name text,guest_share_units integer)
+returns uuid language sql as $$
+  insert into public.story_members(story_id,display_name,member_kind,share_units)
+  values(target_story_id,guest_name,'guest',guest_share_units) returning id;
+$$;

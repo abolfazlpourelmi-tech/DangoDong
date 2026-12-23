@@ -1,0 +1,35 @@
+const {chromium}=require('playwright')
+const fs=require('fs'),path=require('path')
+;(async()=>{
+const [w='390',theme='light']=process.argv.slice(2)
+const mode='after'
+const bundle=path.resolve('dist')
+if (!['320','360','390','430'].includes(w) || !['light','dark'].includes(theme)) throw Error('Unsupported viewport')
+if (!fs.existsSync(path.join(bundle,'index.html'))) throw Error('Export Expo web to dist/ first')
+let b=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking']})
+const p=await b.newPage({viewport:{width:+w,height:w==='320'?650:844},deviceScaleFactor:2,colorScheme:theme,locale:'fa-IR'})
+let dir='dist-qa/'+w+theme;fs.mkdirSync(dir,{recursive:true})
+let errors=[];p.on('pageerror',e=>{errors.push(e.message);console.error(e.message)})
+p.setDefaultTimeout(4500)
+await p.route('**/*',async r=>{let u=new URL(r.request().url());if(u.hostname!=='localhost')return r.abort();let file=path.resolve(bundle,'.'+(u.pathname==='/'?'/index.html':u.pathname));if(!file.startsWith(path.resolve(bundle)+'/')||!fs.existsSync(file))return r.abort();await r.fulfill({path:file})})
+let snap=async n=>{await p.waitForTimeout(460);await p.evaluate(()=>document.fonts.ready);if(n!=='failed' && await p.evaluate(()=>document.documentElement.scrollWidth)>+w)throw Error("horizontal overflow "+n);await p.screenshot({path:dir+'/'+n+'.png'});console.log(n,await p.evaluate(()=>document.documentElement.scrollWidth))},txt=x=>p.getByText(x,{exact:typeof x==='string'}).last(),tap=x=>txt(x).click(),input=x=>p.getByPlaceholder(x).last()
+try{
+await p.goto('http://localhost/'); await p.waitForTimeout(950)
+await snap('01-start')
+await tap(/ساخت ماجرای جدید|شروع تقسیم هزینه|ساخت گروه جدید/);await input('مثلاً شام جمعه').fill('شام جمعه');await snap('02-group')
+await tap(/بعدی:|انتخاب همراه|بعدی،/);await input('اسم نفر ۲').fill('سارا');if(!await input('اسم نفر ۳').count())await tap('افزودن نفر');await input('اسم نفر ۳').fill('مهدی');await snap('03-people')
+await tap(/ساخت .*برای ۳ نفر/);await p.waitForTimeout(2800);await snap('04-empty')
+await p.getByLabel('ثبت خرج جدید',{exact:true}).last().click();await p.getByLabel('مبلغ خرج به تومان').fill('۴۵۰۰۰۰');await snap('05-expense');await tap('ثبت خرج');await p.waitForTimeout(2900);await snap('06-home');await tap('خرج‌ها');await snap('07-expenses');await tap('تسویه');await snap('08-settlement')
+{
+  await tap('اشتراک خلاصهٔ حساب');await snap('09-share')
+  const visible=await p.locator('body').innerText()
+  if(!visible.includes('۴۵۰٬۰۰۰')||!visible.includes('۱۵۰٬۰۰۰'))throw Error('wrong totals')
+  await tap('بستن');await p.waitForTimeout(300)
+  await tap('دریافت کردم');await snap('10-confirm');await tap('بله، ثبت کن')
+  await p.waitForTimeout(420);await tap('اصلاح ثبت اشتباه');await tap('بله، ثبت کن');await p.waitForTimeout(500)
+  if(await p.getByText('دریافت کردم',{exact:true}).count()!==2)throw Error('correction did not restore both payments')
+  await tap('خرج‌ها');await tap('غذا');await snap('11-detail');await tap('ویرایش');await snap('12-edit');await tap('ذخیره تغییرات');await p.waitForTimeout(2800);await tap('حساب من');await snap('13-account')
+}
+if(errors.length)throw Error(errors.join(','))
+}catch(e){console.error(e.message,(await p.locator('body').innerText()).slice(-700));await snap('failed');process.exitCode=1}finally{await b.close()}
+})()

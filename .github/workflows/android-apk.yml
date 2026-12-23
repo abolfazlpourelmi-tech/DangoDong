@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+env:
+  EXPO_PUBLIC_ANALYTICS_ENABLED: ${{ vars.EXPO_PUBLIC_ANALYTICS_ENABLED || 'true' }}
+  EXPO_PUBLIC_APPMETRICA_KEY: ${{ vars.EXPO_PUBLIC_APPMETRICA_KEY || '8609c490-6d59-4415-aba7-1febccc1375f' }}
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -16,6 +20,16 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+
+      - name: Require existing release configuration
+        env:
+          URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
+          CLIENT: ${{ secrets.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+          SIGNING: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$URL" && test -n "$CLIENT" && test -n "$SIGNING" || exit 1
+          [[ "$URL" == https://* ]]
+          node -e "const a = require('./app.json').expo; if(a.version !== require('./package.json').version || a.android.package !== 'com.dong.mobile') process.exit(1)"
 
       - name: Read app version
         id: app_version
@@ -99,9 +113,15 @@ jobs:
           UNSIGNED_APK=android/app/build/outputs/apk/release/app-release.apk
           ALIGNED_APK="$RUNNER_TEMP/dangodong-aligned.apk"
           SIGNED_APK="android/app/build/outputs/apk/release/dangodong-v${APP_VERSION}.apk"
-          "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/zipalign" -f -P 16 4 "$UNSIGNED_APK" "$ALIGNED_APK"
           "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE_PATH" --ks-key-alias "$KEY_ALIAS" --ks-pass "pass:$KEYSTORE_PASSWORD" --key-pass "pass:$KEY_PASSWORD" --out "$SIGNED_APK" "$ALIGNED_APK"
-          "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$SIGNED_APK" | tee "$RUNNER_TEMP/cert.txt"
+          grep -Fi 'Signer #1 certificate SHA-256 digest: dc8e1a769a781aa87088c16691504629e2eaab5bb5071df6d9b3e75f1f279ecd' "$RUNNER_TEMP/cert.txt"
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$SIGNED_APK"
+          "$BUILD_TOOLS/aapt" dump badging "$SIGNED_APK" > "$RUNNER_TEMP/badging.txt"
+          CODE=$(node -p "require('./app.json').expo.android.versionCode")
+          grep -F "package: name='com.dong.mobile' versionCode='$CODE' versionName='$APP_VERSION'" "$RUNNER_TEMP/badging.txt"
+          sha256sum "$SIGNED_APK" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload signed APK
         uses: actions/upload-artifact@v4

@@ -3,7 +3,6 @@
 
 export function startAnalytics() {}
 
-export function identifyUser(_userId: string | null) {}
 
 export function track(_event: string, _params?: Record<string, string | number | boolean>) {}
 

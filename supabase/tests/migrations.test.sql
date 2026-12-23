@@ -249,3 +249,62 @@ select pg_temp.denies(
 select pg_temp.denies(
   $$select public.delete_guest_member('bbbbbbbb-0000-0000-0000-00000000000e')$$,
   'an unauthenticated caller cannot remove a guest');
+
+-- Ledger v2. A late constraint failure must roll back earlier deletes.
+set request.jwt.claim.sub = '11111111-1111-1111-1111-111111111111';
+do $$
+declare
+  sid uuid:='aaaaaaaa-0000-0000-0000-000000000001';
+  m uuid:='bbbbbbbb-0000-0000-0000-00000000000c';
+  payer uuid:='bbbbbbbb-0000-0000-0000-00000000000a';
+  ids uuid[]; parts jsonb; eid uuid;
+begin
+  update public.story_members set household_members=array['سارا','مهدی'],share_units=2 where id=m returning person_ids into ids;
+  parts:=jsonb_build_array(jsonb_build_object('id',ids[1],'memberId',m,'amount',20000),jsonb_build_object('id',ids[2],'memberId',m,'amount',80000));
+  eid:=public.save_expense_v2(sid,null,null,'test-request','شام',100000,'food',payer,'custom',parts);
+  perform pg_temp.ok(eid=public.save_expense_v2(sid,null,null,'test-request','شام',100000,'food',payer,'custom',parts),'retry returns same expense');
+  perform pg_temp.ok((select person_shares=parts and revision=1 from public.expenses where id=eid),'preserve person shares');
+  perform pg_temp.ok((select sum(amount)=100000 from public.expense_shares where expense_id=eid),'account shares sum');
+  perform public.save_expense_v2(sid,eid,1,'test-edit','ویرایش',100000,'food',payer,'custom',parts);
+  perform pg_temp.denies(format('select public.save_expense_v2(%L,%L,1,%L,%L,100000,%L,%L,%L,%L)',sid,eid,'test-edit','شام','food',payer,'custom',parts),'reject stale edit');
+  perform pg_temp.denies(format('select public.save_expense_v2(%L,null,null,%L,%L,20000,%L,%L,%L,%L)',sid,'test-invalid','شام','food',payer,'custom',parts),'reject misallocated expense');
+end $$;
+
+do $$
+declare sid uuid:=gen_random_uuid(); a uuid:=gen_random_uuid(); b uuid:=gen_random_uuid(); e uuid:=gen_random_uuid(); pid uuid;
+begin
+ insert into public.stories(id,owner_id,name,template) values(sid,auth.uid(),'آزمون','trip');
+ insert into public.story_members(id,user_id,story_id) values(a,auth.uid(),sid),(b,'22222222-2222-2222-2222-222222222222',sid);
+ insert into public.expenses(id,story_id,title,amount,paid_by) values(e,sid,'test',200,a);
+ insert into public.expense_shares(expense_id,member_id,amount) values(e,b,200);
+ update public.stories set status='completed' where id=sid;
+ pid:=public.payment_v2(sid,b,a,200,'test-payment');
+ perform pg_temp.ok(public.payment_v2(sid,b,a,200,'test-payment')=pid,'payment retry returns same record');
+ perform pg_temp.denies(format('select public.payment_v2(%L,%L,%L,200,%L)',sid,b,a,'duplicate'),'stale payment refused');
+ perform public.payment_v2(sid,a,b,200,'correction',pid);
+ perform pg_temp.denies(format('select public.payment_v2(%L,%L,%L,200,%L,%L)',sid,a,b,'duplicate',pid),'no double correction');
+ perform public.payment_v2(sid,b,a,200,'after-correction');
+ perform public.remove_story_v2(sid);
+end $$;
+set request.jwt.claim.sub = '22222222-2222-2222-2222-222222222222';
+select pg_temp.denies($$select public.remove_story_v2('aaaaaaaa-0000-0000-0000-000000000001')$$,'nonowner cannot delete story');
+set request.jwt.claim.sub = '11111111-1111-1111-1111-111111111111';
+create table public.test_blocker (sid uuid references public.stories(id));
+insert into public.test_blocker select id from public.stories;
+select pg_temp.denies($$select public.remove_story_v2('aaaaaaaa-0000-0000-0000-000000000001')$$,'late failure');
+select pg_temp.ok(exists(select from public.expense_shares) and exists(select from public.settlements),'late failure rolls everything back');
+drop table public.test_blocker;
+select public.remove_story_v2('aaaaaaaa-0000-0000-0000-000000000001');
+select pg_temp.ok(not exists(select from public.expenses) and not exists(select from public.story_members) and not exists(select from public.settlements) and not exists(select from public.expense_shares),'delete entire group with dependent rows');
+
+do $$
+declare draft uuid:=gen_random_uuid(); sid uuid;
+begin
+  perform pg_temp.denies(format('select public.create_group_v2(%L,%L,%L,array[%L],%L)',draft,'شام','restaurant','سارا','[["رضا"],["ع"]]'),'bad last guest cancels group');
+  perform pg_temp.ok(not exists(select from public.stories where name='شام'),'no partial group');
+  sid:=public.create_group_v2(draft,'شام','restaurant',array['سارا'],'[["رضا","آرزو"],["علی"]]');
+  perform pg_temp.ok(public.create_group_v2(draft,'شام','restaurant',array['سارا'],'[["رضا","آرزو"],["علی"]]')=sid,'no duplicate group on retry');
+  perform pg_temp.ok((select count(*)=3 and sum(share_units)=4 from public.story_members where story_id=sid),'all households present');
+  perform public.remove_story_v2(sid);
+  perform pg_temp.ok(not exists(select from public.story_requests where nonce=draft),'clears request with group');
+end $$;

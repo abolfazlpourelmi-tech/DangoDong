@@ -1,5 +1,6 @@
+import { light, usePalette } from './theme/tokens';
 import type { Session } from '@supabase/supabase-js';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useMemo, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Keyboard,
@@ -14,14 +15,11 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { track } from './analytics';
 import { toIranPhone, toLatinDigits } from './phone';
-import { isSupabaseConfigured, supabase } from './supabase';
+import { isLocalWebPreview, isSupabaseConfigured, supabase } from './supabase';
 
 type Stage = 'welcome' | 'phone' | 'otp' | 'profile' | 'unreachable' | 'ready';
 
 const OTP_EXPIRY_SECONDS = 60;
-const isLocalWebPreview = Platform.OS === 'web'
-  && typeof window !== 'undefined'
-  && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
 function friendlyError(message: string) {
   const lower = message.toLowerCase();
@@ -36,17 +34,19 @@ function friendlyError(message: string) {
     return 'شروع بدون شماره هنوز در سرور فعال نشده است. چند لحظه دیگر دوباره امتحان کن.';
   }
   if (lower.includes('unsupported phone provider') || lower.includes('sms')) {
-    return 'ارسال پیامک هنوز فعال نشده است. برای تست باید Test OTP در Supabase تنظیم شود و برای نسخه واقعی ملی‌پیامک متصل شود.';
+    return 'ارسال پیامک فعلاً در دسترس نیست. می‌تونی بدون شماره شروع کنی.';
   }
   if (lower.includes('token') || lower.includes('otp')) return 'کد واردشده صحیح نیست یا منقضی شده است.';
   if (lower.includes('rate')) return 'تعداد درخواست‌ها زیاد شده؛ کمی بعد دوباره تلاش کنید.';
   if (lower.includes('hook') || lower.includes('service currently unavailable')) {
     return 'سرویس ارسال پیامک موقتاً پاسخ نداد؛ چند لحظه بعد دوباره تلاش کنید.';
   }
-  return message;
+  return 'درخواست انجام نشد. کمی بعد دوباره تلاش کن.';
 }
 
 export function AuthGate({ children }: { children: ReactNode }) {
+  const C = usePalette();
+  const styles = useMemo(() => makeStyles(C), [C]);
   // Until now this whole component was silent: the SDK was activated before it
   // rendered, so installs and sessions were counted, but nothing said whether
   // somebody got past the first screen. Anyone who stopped here left no trace.
@@ -76,6 +76,12 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const [secondsRemaining, setSecondsRemaining] = useState(0);
   const [fullName, setFullName] = useState('');
   const [error, setError] = useState('');
+
+  const entered = useRef(false);
+  useEffect(() => {
+    if (!isSupabaseConfigured || isLocalWebPreview || loading || entered.current) return;
+    if (stage === 'welcome') { entered.current = true; track('onboarding_started'); }
+  }, [loading,stage]);
 
   async function resolveAccount(nextSession: Session | null) {
     setSession(nextSession);
@@ -174,7 +180,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
       // Seen five times in a row on a real device before it finally succeeded,
       // which is four times more than anyone would keep pressing. Without the
       // reason there is no way to tell a server switch from a rate limit.
-      reportStage('welcome', 'anonymous_failed', authError.message.slice(0, 120));
+      reportStage('welcome', 'anonymous_failed', 'auth_failed');
       setError(friendlyError(authError.message));
       return;
     }
@@ -255,14 +261,15 @@ export function AuthGate({ children }: { children: ReactNode }) {
     }
     setSubmitting(false);
     reportStage('profile', 'saved');
+    track('onboarding_completed');
     setStage('ready');
   }
 
-  if (!isSupabaseConfigured) return <>{children}</>;
-  // Local browser previews must never consume SMS credits. Production Android
-  // builds do not satisfy this localhost-only condition.
   if (isLocalWebPreview) return <>{children}</>;
-  if (loading) return <View style={[styles.page, { paddingTop: insets.top }]}><ActivityIndicator size="large" color="#6652D9" /></View>;
+  if (!isSupabaseConfigured) return (
+    <View style={styles.page}><Text style={styles.error}>تنظیمات اتصال این نسخه کامل نیست. لطفاً از نسخهٔ رسمی استفاده کن.</Text></View>
+  );
+  if (loading) return <View style={[styles.page, { paddingTop: insets.top }]}><ActivityIndicator size="large" color={C.purpleDark} /></View>;
   if (stage === 'ready') return <>{children}</>;
 
   return (
@@ -276,7 +283,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
         <View style={styles.brand}><Text style={styles.brandLetter}>د</Text></View>
         <Text style={styles.title}>{stage === 'profile' ? 'اسمت چیه؟' : stage === 'unreachable' ? 'حسابت خوانده نشد' : stage === 'welcome' ? 'دنگودونگ' : 'ورود با شماره موبایل'}</Text>
         <Text style={styles.subtitle}>
-          {stage === 'welcome' && 'خرج‌های دوستانه را اینجا ثبت کن تا آخرش معلوم شود هر کس چقدر به چه کسی بدهکار است.'}
+          {stage === 'welcome' && 'خرج رو وارد کن، سهم هر نفر رو ببین. یک گوشی برای کل جمع کافیه.'}
           {stage === 'phone' && 'شماره موبایلت را وارد کن تا کد ورود برایت پیامک شود.'}
           {stage === 'otp' && 'کد شش‌رقمی که پیامک شد را وارد کن.'}
           {stage === 'profile' && 'همین اسم را بقیه در ماجراهای مشترک می‌بینند.'}
@@ -291,7 +298,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
               onPress={startWithoutPhone}
               style={({ pressed }) => [styles.button, pressed && styles.buttonPressed, submitting && styles.buttonDisabled]}
             >
-              {submitting ? <ActivityIndicator color="#FFFFFF" /> : <Text style={styles.buttonText}>شروع کنیم</Text>}
+              {submitting ? <ActivityIndicator color="#FFFFFF" /> : <Text style={styles.buttonText}>شروع بدون شماره</Text>}
             </Pressable>
             <Pressable accessibilityRole="button" disabled={submitting} onPress={() => { setError(''); setStage('phone'); }} style={styles.secondaryButton}>
               <Text style={styles.secondaryButtonText}>قبلاً حساب داشتم</Text>
@@ -308,7 +315,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
               maxLength={11}
               onChangeText={(value) => setPhone(toLatinDigits(value).slice(0, 11))}
               placeholder="۰۹۱۲۱۲۳۴۵۶۷"
-              placeholderTextColor="#A19BA9"
+              placeholderTextColor={C.faint}
               style={styles.input}
               textAlign="center"
               value={phone}
@@ -325,7 +332,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
               maxLength={6}
               onChangeText={(value) => setOtp(toLatinDigits(value).slice(0, 6))}
               placeholder="ــــــ"
-              placeholderTextColor="#A19BA9"
+              placeholderTextColor={C.faint}
               style={[styles.input, styles.otpInput]}
               textAlign="center"
             value={otp}
@@ -347,7 +354,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
         {stage === 'profile' && (
           <View style={styles.fields}>
             <Text style={styles.label}>اسم تو</Text>
-            <TextInput accessibilityLabel="اسم تو" onChangeText={setFullName} placeholder="مثلاً امیر" placeholderTextColor="#A19BA9" style={styles.input} textAlign="right" value={fullName} />
+            <TextInput accessibilityLabel="اسم تو" onChangeText={setFullName} placeholder="مثلاً امیر" placeholderTextColor={C.faint} style={styles.input} textAlign="right" value={fullName} />
           </View>
         )}
 
@@ -373,29 +380,29 @@ export function AuthGate({ children }: { children: ReactNode }) {
   );
 }
 
-const styles = StyleSheet.create({
-  page: { flex: 1, backgroundColor: '#FFF8EF', alignItems: 'center', justifyContent: 'center' },
+const makeStyles = (C: typeof light) => StyleSheet.create({
+  page: { flex: 1, backgroundColor: C.canvas, alignItems: 'center', justifyContent: 'center' },
   scroll: { flex: 1, width: '100%' },
   center: { flexGrow: 1, width: '100%', maxWidth: 440, alignSelf: 'center', paddingHorizontal: 28, paddingTop: 28, alignItems: 'center', justifyContent: 'center' },
-  brand: { width: 68, height: 68, borderRadius: 24, backgroundColor: '#6652D9', alignItems: 'center', justifyContent: 'center', marginBottom: 20 },
+  brand: { width: 68, height: 68, borderRadius: 24, backgroundColor: C.purple, alignItems: 'center', justifyContent: 'center', marginBottom: 20 },
   brandLetter: { color: '#FFFFFF', fontSize: 36, fontWeight: '900' },
-  title: { color: '#25203A', fontSize: 26, fontWeight: '800', writingDirection: 'rtl', marginBottom: 8 },
-  subtitle: { color: '#777184', fontSize: 15, lineHeight: 25, textAlign: 'center', writingDirection: 'rtl', marginBottom: 24 },
+  title: { color: C.ink, fontSize: 26, fontWeight: '800', writingDirection: 'rtl', marginBottom: 8 },
+  subtitle: { color: C.muted, fontSize: 15, lineHeight: 25, textAlign: 'center', writingDirection: 'rtl', marginBottom: 24 },
   fields: { width: '100%' },
-  label: { color: '#25203A', fontSize: 14, fontWeight: '700', textAlign: 'right', writingDirection: 'rtl', marginBottom: 7 },
-  input: { width: '100%', minHeight: 56, borderWidth: 1, borderColor: '#E5DCD2', borderRadius: 18, backgroundColor: '#FFFFFF', color: '#25203A', paddingHorizontal: 16, fontSize: 16, marginBottom: 16 },
+  label: { color: C.ink, fontSize: 14, fontWeight: '700', textAlign: 'right', writingDirection: 'rtl', marginBottom: 7 },
+  input: { width: '100%', minHeight: 56, borderWidth: 1, borderColor: C.line, borderRadius: 18, backgroundColor: C.paper, color: C.ink, paddingHorizontal: 16, fontSize: 16, marginBottom: 16 },
   otpInput: { fontSize: 25, letterSpacing: 10 },
-  otpTimer: { color: '#777184', fontSize: 13, fontWeight: '700', marginTop: -6, marginBottom: 14, writingDirection: 'rtl' },
-  hint: { color: '#777184', fontSize: 12, textAlign: 'right', writingDirection: 'rtl', marginTop: -6, marginBottom: 10 },
-  error: { width: '100%', color: '#C84359', backgroundColor: '#FFE8EC', borderRadius: 14, padding: 12, textAlign: 'right', writingDirection: 'rtl', lineHeight: 21, marginBottom: 14 },
+  otpTimer: { color: C.muted, fontSize: 13, fontWeight: '700', marginTop: -6, marginBottom: 14, writingDirection: 'rtl' },
+  hint: { color: C.muted, fontSize: 12, textAlign: 'right', writingDirection: 'rtl', marginTop: -6, marginBottom: 10 },
+  error: { width: '100%', color: C.debtInk, backgroundColor: C.debtPale, borderRadius: 14, padding: 12, textAlign: 'right', writingDirection: 'rtl', lineHeight: 21, marginBottom: 14 },
   welcomeActions: { width: '100%', gap: 12 },
-  secondaryButton: { width: '100%', minHeight: 52, borderRadius: 18, borderWidth: 1, borderColor: '#D8CFEC', backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
-  secondaryButtonText: { color: '#6652D9', fontSize: 15, fontWeight: '800', writingDirection: 'rtl' },
-  anonymousNotice: { color: '#777184', fontSize: 12, lineHeight: 20, textAlign: 'center', writingDirection: 'rtl', marginTop: 2 },
-  button: { width: '100%', minHeight: 56, borderRadius: 18, backgroundColor: '#6652D9', alignItems: 'center', justifyContent: 'center', marginTop: 4 },
+  secondaryButton: { width: '100%', minHeight: 52, borderRadius: 18, borderWidth: 1, borderColor: C.line, backgroundColor: C.paper, alignItems: 'center', justifyContent: 'center' },
+  secondaryButtonText: { color: C.purpleDark, fontSize: 15, fontWeight: '800', writingDirection: 'rtl' },
+  anonymousNotice: { color: C.muted, fontSize: 12, lineHeight: 20, textAlign: 'center', writingDirection: 'rtl', marginTop: 2 },
+  button: { width: '100%', minHeight: 56, borderRadius: 18, backgroundColor: C.purple, alignItems: 'center', justifyContent: 'center', marginTop: 4 },
   buttonPressed: { backgroundColor: '#4936B6', transform: [{ scale: 0.99 }] },
   buttonDisabled: { opacity: 0.65 },
   buttonText: { color: '#FFFFFF', fontSize: 16, fontWeight: '800', writingDirection: 'rtl' },
-  link: { color: '#6652D9', fontSize: 14, fontWeight: '700', marginBottom: 14, writingDirection: 'rtl' },
-  escapeLink: { color: '#777184', fontSize: 13, fontWeight: '700', marginTop: 16, writingDirection: 'rtl' },
+  link: { color: C.purpleDark, fontSize: 14, fontWeight: '700', marginBottom: 14, writingDirection: 'rtl' },
+  escapeLink: { color: C.muted, fontSize: 13, fontWeight: '700', marginTop: 16, writingDirection: 'rtl' },
 });

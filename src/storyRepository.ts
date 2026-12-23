@@ -29,22 +29,26 @@ export async function loadOnlineStories(): Promise<OnlineStory[]> {
   const currentUserId = authData.session?.user.id;
   if (!currentUserId) return [];
 
-  const { data: storyRows, error: storyError } = await supabase
+  const { data: storyRows, error: storyError, count: storyCount } = await supabase
     .from('stories')
-    .select('id, owner_id, name, template, status, invite_code, completed_at, created_at')
+    .select('id, owner_id, name, template, status, invite_code, completed_at, created_at', {count:'exact'})
     .order('created_at', { ascending: false });
   if (storyError) throw storyError;
+  if (storyCount !== storyRows?.length) throw new Error("Incomplete ledger");
   if (!storyRows?.length) return [];
 
   const storyIds = storyRows.map((row) => row.id);
-  const [{ data: memberRows, error: memberError }, { data: expenseRows, error: expenseError }, { data: settlementRows, error: settlementError }] = await Promise.all([
-    supabase.from('story_members').select('id, story_id, user_id, share_units, member_kind, display_name, household_members, joined_at').in('story_id', storyIds),
-    supabase.from('expenses').select('id, story_id, title, amount, category, paid_by, participant_person_count, created_at, created_by').in('story_id', storyIds).order('created_at', { ascending: false }),
-    supabase.from('settlements').select('id, story_id, from_member_id, to_member_id, amount, status, paid_at, created_at').in('story_id', storyIds),
+  const [{ data: memberRows, error: memberError, count: memberCount }, { data: expenseRows, error: expenseError, count: expenseCount }, { data: settlementRows, error: settlementError, count: settlementCount }] = await Promise.all([
+    supabase.from('story_members').select('id, story_id, user_id, share_units, member_kind, display_name, household_members, person_ids, joined_at', {count:'exact'}).in('story_id', storyIds),
+    supabase.from('expenses').select('id, story_id, title, amount, category, paid_by, participant_person_count, created_at, created_by, person_shares, split_mode, revision', {count:'exact'}).in('story_id', storyIds).order('created_at', { ascending: false }),
+    supabase.from('settlements').select('id, story_id, from_member_id, to_member_id, amount, status, paid_at, created_at, entered_by, reverses', {count:'exact'}).in('story_id', storyIds).order('created_at').order('id'),
   ]);
   if (memberError) throw memberError;
+  if (memberCount !== memberRows?.length) throw new Error("Incomplete ledger");
   if (expenseError) throw expenseError;
+  if (expenseCount !== expenseRows?.length) throw new Error("Incomplete ledger");
   if (settlementError) throw settlementError;
+  if (settlementCount !== settlementRows?.length) throw new Error("Incomplete ledger");
 
   const profileIds = [...new Set((memberRows ?? []).map((row) => row.user_id).filter(Boolean))] as string[];
   const { data: profileRows, error: profileError } = profileIds.length
@@ -54,10 +58,11 @@ export async function loadOnlineStories(): Promise<OnlineStory[]> {
   const profileNames = new Map((profileRows ?? []).map((profile) => [profile.id, profile.full_name]));
 
   const expenseIds = (expenseRows ?? []).map((row) => row.id);
-  const { data: shareRows, error: shareError } = expenseIds.length
-    ? await supabase.from('expense_shares').select('expense_id, member_id, amount, item_label').in('expense_id', expenseIds)
-    : { data: [], error: null };
+  const { data: shareRows, error: shareError, count: shareCount } = expenseIds.length
+    ? await supabase.from('expense_shares').select('expense_id, member_id, amount, item_label', {count:'exact'}).in('expense_id', expenseIds)
+    : { data: [], error: null, count: 0 };
   if (shareError) throw shareError;
+  if (shareCount !== shareRows?.length) throw new Error("Incomplete ledger");
 
   return storyRows.map((story) => {
     const storyMembers: Member[] = (memberRows ?? [])
@@ -82,6 +87,7 @@ export async function loadOnlineStories(): Promise<OnlineStory[]> {
           kind: row.member_kind,
           userId: row.user_id ?? undefined,
           householdMembers,
+          personIds: row.person_ids,
         };
       });
     const storyExpenses: Expense[] = (expenseRows ?? [])
@@ -89,6 +95,7 @@ export async function loadOnlineStories(): Promise<OnlineStory[]> {
       .map((row) => ({
         id: row.id,
         title: row.title,
+        people: row.person_shares ?? undefined, splitMode: row.split_mode ?? undefined, revision: row.revision,
         amount: Number(row.amount),
         payerId: row.paid_by,
         category: row.category,
@@ -106,6 +113,7 @@ export async function loadOnlineStories(): Promise<OnlineStory[]> {
       .filter((row) => row.story_id === story.id && row.status === 'paid')
       .map((row) => ({
         id: row.id,
+        enteredBy: row.entered_by, reverses:row.reverses,
         fromId: row.from_member_id,
         toId: row.to_member_id,
         amount: Number(row.amount),
@@ -126,19 +134,15 @@ export async function loadOnlineStories(): Promise<OnlineStory[]> {
   });
 }
 
-export async function createOnlineStory(name: string, template: OnlineStory['template'], shareUnits: number, householdMembers: string[]) {
+export async function createOnlineStory(
+  draftId: string, name: string, template: OnlineStory['template'],
+  ownerNames: string[], guests: string[][],
+) {
   if (!supabase) throw new Error('Supabase is not configured');
-  const { data, error } = await supabase.rpc('create_story', {
-    story_name: name,
-    story_template: template,
-    owner_share_units: shareUnits,
+  const { data, error } = await supabase.rpc('create_group_v2', {
+    draft_id: draftId, group_name: name, template_in: template, owner_names: ownerNames, guests,
   });
   if (error) throw error;
-  const { error: householdError } = await supabase.rpc('set_current_household_members', {
-    target_story_id: data,
-    member_names: householdMembers,
-  });
-  if (householdError) throw householdError;
   return data as string;
 }
 
@@ -181,7 +185,7 @@ export async function deleteOnlineGuest(memberId: string) {
 
 export async function deleteOnlineStory(storyId: string) {
   if (!supabase) throw new Error('Supabase is not configured');
-  const { error } = await supabase.rpc('delete_story', { target_story_id: storyId });
+  const { error } = await supabase.rpc('remove_story_v2', { target_story_id: storyId });
   if (error) throw error;
 }
 
@@ -200,26 +204,14 @@ export async function joinOnlineStory(inviteCode: string, shareUnits: number, ho
   return data as string;
 }
 
-export async function createOnlineExpense(storyId: string, expense: Expense) {
+export async function saveOnlineExpense(storyId: string, expense: Expense, nonce: string, previous?: Expense | null) {
   if (!supabase) throw new Error('Supabase is not configured');
-  const { data, error } = await supabase.rpc('create_story_expense', {
-    target_story_id: storyId,
-    expense_title: expense.title,
-    expense_amount: expense.amount,
-    expense_category: expense.category ?? 'other',
-    payer_member_id: expense.payerId,
-    allocations: (expense.allocations ?? []).map((allocation) => ({
-      member_id: allocation.memberId,
-      amount: allocation.amount,
-      label: allocation.label ?? null,
-    })),
+  const { data, error } = await supabase.rpc('save_expense_v2', {
+    sid: storyId, eid: previous?.id ?? null, expected_revision: previous?.revision ?? null,
+    nonce, title_in: expense.title, amount_in: expense.amount, category_in: expense.category ?? 'other',
+    payer: expense.payerId, mode_in: expense.splitMode, people: expense.people,
   });
   if (error) throw error;
-  const { error: participantCountError } = await supabase.rpc('set_expense_participant_person_count', {
-    target_expense_id: data,
-    person_count: Math.max(1, Math.round(expense.participantPersonCount ?? expense.allocations?.length ?? 1)),
-  });
-  if (participantCountError) throw participantCountError;
   return data as string;
 }
 
@@ -235,24 +227,6 @@ export async function loadStoryMemberCards(storyId: string): Promise<Record<stri
   return cards;
 }
 
-export async function updateOnlineExpense(expenseId: string, expense: Expense) {
-  if (!supabase) throw new Error('Supabase is not configured');
-  const { error } = await supabase.rpc('update_story_expense', {
-    target_expense_id: expenseId,
-    expense_title: expense.title,
-    expense_amount: expense.amount,
-    expense_category: expense.category ?? 'other',
-    payer_member_id: expense.payerId,
-    allocations: (expense.allocations ?? []).map((allocation) => ({
-      member_id: allocation.memberId,
-      amount: allocation.amount,
-      label: allocation.label ?? null,
-    })),
-    person_count: Math.max(1, Math.round(expense.participantPersonCount ?? expense.allocations?.length ?? 1)),
-  });
-  if (error) throw error;
-}
-
 export async function deleteOnlineExpense(expenseId: string) {
   if (!supabase) throw new Error('Supabase is not configured');
   const { error } = await supabase.rpc('delete_story_expense', { target_expense_id: expenseId });
@@ -265,15 +239,12 @@ export async function completeOnlineStory(storyId: string) {
   if (error) throw error;
 }
 
-export async function recordOnlinePayment(storyId: string, transfer: { fromId: string; toId: string; amount: number }) {
+export async function recordOnlinePayment(storyId: string, transfer: SettlementPayment | import('./settlement').Transfer, nonce:string) {
   if (!supabase) throw new Error('Supabase is not configured');
-  const { data, error } = await supabase.rpc('record_story_payment', {
-    target_story_id: storyId,
-    debtor_member_id: transfer.fromId,
-    creditor_member_id: transfer.toId,
-    payment_amount: transfer.amount,
+  const { data,error }=await supabase.rpc('payment_v2',{
+    sid:storyId, debtor:transfer.fromId, creditor:transfer.toId, value_in:transfer.amount, nonce, correction:transfer.reverses ?? null
   });
-  if (error) throw error;
+  if(error) throw error;
   return data as string;
 }
 

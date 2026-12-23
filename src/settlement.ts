@@ -7,6 +7,7 @@ export type Member = {
   kind?: 'registered' | 'guest';
   userId?: string;
   householdMembers?: string[];
+  personIds?: string[];
 };
 
 export type ExpenseCategory = 'stay' | 'food' | 'transport' | 'shopping' | 'fun' | 'other';
@@ -25,7 +26,22 @@ export type Expense = {
   createdById?: string;
   category?: ExpenseCategory;
   participantPersonCount?: number;
+  splitMode?: 'equal' | 'custom' | 'itemized';
+  people?: PersonShare[];
+  revision?: number;
 };
+
+export type PersonShare = { id: string; memberId: string; amount: number; item?: string };
+
+export function restorePeople(saved: PersonShare[], current: {id:string; memberId:string}[]) {
+  const ids = new Set<string>();
+  for (const p of saved) {
+    if (ids.has(p.id) || !current.some(c => c.id === p.id && c.memberId === p.memberId)) return null;
+    ids.add(p.id);
+  }
+  return { chosen: [...ids], shares: Object.fromEntries(saved.map(p => [p.id, String(p.amount)])),
+    items: Object.fromEntries(saved.map(p => [p.id, p.item ?? ''])) };
+}
 
 export type ExpenseAllocation = {
   memberId: string;
@@ -39,6 +55,8 @@ export type Balance = {
 };
 
 export type Transfer = {
+  reverses?: string;
+  enteredBy?: string;
   fromId: string;
   toId: string;
   amount: number;
@@ -167,84 +185,51 @@ export function calculateBalances(members: Member[], expenses: Expense[]): Balan
   }));
 }
 
-export function createSettlement(balances: Balance[]): Transfer[] {
-  const nonZero = balances.filter((item) => item.amount !== 0);
 
-  // Exact debt minimization grows exponentially. Typical travel groups are small,
-  // so solve those exactly and keep a deterministic direct-payment fallback for
-  // unusually large groups.
-  if (nonZero.length <= 12) {
-    const exact = createMinimumSettlement(nonZero);
-    const direct = createGreedySettlement(nonZero);
-    // Prefer intuitive debtor-to-creditor payments whenever they achieve the
-    // same minimum count. Use intermediary payments only when they truly remove
-    // a transaction.
-    return direct.length === exact.length ? direct : exact;
-  }
-
-  return createGreedySettlement(nonZero);
+/** Fail closed when a realtime snapshot contains just part of a write. */
+export function ledgerComplete(members: Member[], expenses: Expense[], payments: SettlementPayment[]) {
+  const ids = new Set(members.map(m => m.id));
+  const valid = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  return members.length > 0 && ids.size === members.length &&
+    valid([...expenses, ...payments].reduce((s, row) => s + row.amount, 0)) &&
+    expenses.every(e => ids.has(e.payerId) && valid(e.amount) && e.amount > 0 &&
+      e.allocations?.length && e.allocations.every(a => ids.has(a.memberId) && valid(a.amount)) &&
+      e.allocations.reduce((s, a) => s + a.amount, 0) === e.amount) &&
+    payments.every(p => ids.has(p.fromId) && ids.has(p.toId) && p.fromId !== p.toId && valid(p.amount) && p.amount > 0);
 }
 
-function createMinimumSettlement(balances: Balance[]): Transfer[] {
-  const memberIds = balances.map((item) => item.memberId);
-  const initial = balances.map((item) => item.amount);
-  const original = new Map(balances.map((item) => [item.memberId, item.amount]));
-  const memo = new Map<string, Transfer[]>();
+export function createSettlement(balances: Balance[]): Transfer[] {
+  const rows = balances.filter(b => b.amount !== 0).sort((a,b) => a.memberId < b.memberId ? -1 : a.memberId > b.memberId ? 1 : 0);
+  if (!rows.length || rows.some(b => !Number.isSafeInteger(b.amount)) ||
+      rows.reduce((sum,b) => sum + b.amount, 0) !== 0) return [];
+  if (rows.length > 12) return createGreedySettlement(rows);
 
-  function quality(transfers: Transfer[]) {
-    const indirectCount = transfers.filter((transfer) => (
-      (original.get(transfer.fromId) ?? 0) >= 0 || (original.get(transfer.toId) ?? 0) <= 0
-    )).length;
-    const volume = transfers.reduce((sum, transfer) => sum + transfer.amount, 0);
-    return { indirectCount, volume };
-  }
-
-  function isBetter(candidate: Transfer[], current?: Transfer[]) {
-    if (!current) return true;
-    if (candidate.length !== current.length) return candidate.length < current.length;
-    const candidateQuality = quality(candidate);
-    const currentQuality = quality(current);
-    if (candidateQuality.indirectCount !== currentQuality.indirectCount) {
-      return candidateQuality.indirectCount < currentQuality.indirectCount;
+  // Each connected payment component sums to zero and costs at least k-1
+  // edges. Maximize the number of zero-sum blocks, then settle each directly.
+  const size = 1 << rows.length;
+  const sums = new Float64Array(size);
+  const count = new Uint8Array(size);
+  const choice = new Uint16Array(size);
+  for (let mask = 1; mask < size; mask++) {
+    const bit = mask & -mask;
+    sums[mask] = sums[mask ^ bit] + rows[31 - Math.clz32(bit)].amount;
+    if (sums[mask] !== 0) continue;
+    for (let block = mask; block; block = (block - 1) & mask) {
+      if (!(block & bit) || sums[block] !== 0) continue;
+      const score = 1 + count[mask ^ block];
+      if (score > count[mask]) {
+        choice[mask] = block;
+        count[mask] = score;
+      }
     }
-    return candidateQuality.volume < currentQuality.volume;
   }
-
-  function solve(state: number[]): Transfer[] {
-    const first = state.findIndex((amount) => amount !== 0);
-    if (first === -1) return [];
-
-    const key = state.join(',');
-    const cached = memo.get(key);
-    if (cached) return cached;
-
-    let best: Transfer[] | undefined;
-    const pairedAmounts = new Set<number>();
-
-    for (let index = first + 1; index < state.length; index += 1) {
-      if (state[first] * state[index] >= 0 || pairedAmounts.has(state[index])) continue;
-      pairedAmounts.add(state[index]);
-
-      const next = [...state];
-      const settlingAmount = Math.abs(next[first]);
-      const step: Transfer = next[first] < 0
-        ? { fromId: memberIds[first], toId: memberIds[index], amount: settlingAmount }
-        : { fromId: memberIds[index], toId: memberIds[first], amount: settlingAmount };
-
-      next[index] += next[first];
-      next[first] = 0;
-      const candidate = [step, ...solve(next)];
-
-      if (isBetter(candidate, best)) best = candidate;
-      if (next[index] === 0) break;
-    }
-
-    const result = best ?? [];
-    memo.set(key, result);
-    return result;
+  const plan: Transfer[] = [];
+  for (let left = size - 1; left; left ^= choice[left]) {
+    const block = choice[left];
+    if (!block) throw new Error('Invalid ledger');
+    plan.push(...createGreedySettlement(rows.filter((_,i) => block & (1 << i))));
   }
-
-  return solve(initial);
+  return plan;
 }
 
 function createGreedySettlement(balances: Balance[]): Transfer[] {

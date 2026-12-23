@@ -3,14 +3,16 @@
  * "new row violates row-level security policy", "JWT expired", "Network
  * request failed". Every catch block in this file used to hand that straight
  * to a toast, so the one moment a user most needs a sentence they can act on
- * was the one moment the app stopped speaking Persian. The raw text still goes
- * to the console for support; the reader gets the reason and what to do next.
+ * was the one moment the app stopped speaking Persian. Avoid logging raw server responses.
  */
 export function friendlyError(error: unknown, fallback: string) {
   const raw = String((error as { message?: unknown })?.message ?? error ?? '');
   if (!raw) return fallback;
-  console.warn('[dong]', raw);
   const lower = raw.toLowerCase();
+  if (lower.includes('incomplete ledger')) return 'همهٔ جزئیات حساب دریافت نشد. دوباره همگام‌سازی کن. اگر ادامه داشت با پشتیبانی تماس بگیر.';
+  if (lower.includes('balance changed') || lower.includes('expense changed')) return 'اطلاعات تغییر کرده. صفحه را تازه کن و دوباره بررسی کن.';
+  if (lower.includes('invalid shares')) return 'جمع سهم‌ها و اعضای انتخاب‌شده را بررسی کن.';
+  if (lower.includes('request already committed')) return 'این درخواست قبلاً ثبت شده. پیش از تلاش دوباره، فهرست را تازه کن.';
   if (lower.includes('network') || lower.includes('failed to fetch') || lower.includes('timeout') || lower.includes('offline')) {
     return 'به اینترنت وصل نیستی. اتصالت را چک کن و دوباره امتحان کن.';
   }

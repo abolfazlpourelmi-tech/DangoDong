@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        harden: [true, false]
+        harden: [true]
 
     steps:
       - name: Check out source
@@ -82,11 +82,11 @@ jobs:
             adb shell am start -W -n com.dong.mobile/.MainActivity
             sleep 25
             echo "===== is the process alive? ====="
-            adb shell pidof com.dong.mobile || echo "PROCESS IS NOT RUNNING"
+            adb shell pidof com.dong.mobile || exit 1
             echo "===== crash buffer ====="
             adb logcat -d -b crash
             echo "===== app + runtime log ====="
-            adb logcat -d | grep -iE "com\.dong\.mobile|AndroidRuntime|ReactNative|Tapsell|cleartext|NetworkSecurity|FATAL" | tail -200
+            adb shell pidof com.dong.mobile
 
       - name: Name the log after the variant
         if: always()

@@ -10,6 +10,10 @@
  * Names are stable: renaming one splits its history in AppMetrica.
  */
 export type AnalyticsEvent =
+  | 'app_opened' | 'onboarding_started' | 'onboarding_completed'
+  | 'story_creation_started' | 'first_expense_started' | 'first_expense_added'
+  | 'settlement_shared' | 'settlement_completed' | 'second_story_created'
+  | 'sheet_result' | 'payment_corrected'
   | 'tab_opened'
   | 'story_created'
   | 'story_joined'
@@ -44,6 +48,5 @@ export type AnalyticsEvent =
 export type AnalyticsParams = Record<string, string | number | boolean>;
 
 export function startAnalytics(): void;
-export function identifyUser(userId: string | null): void;
 export function track(event: AnalyticsEvent, params?: AnalyticsParams): void;
 export function trackFailure(action: string, error: unknown): void;

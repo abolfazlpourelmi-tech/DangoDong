@@ -58,7 +58,7 @@ else
   }
   trap cleanup EXIT
   echo "==> starting a temporary PostgreSQL on port $port"
-  initdb -D "$data_dir" -U postgres --auth=trust >/dev/null
+  initdb -D "$data_dir" -U postgres --encoding=UTF8 --auth=trust >/dev/null
   pg_ctl -D "$data_dir" -o "-k $sock_dir -h '' -p $port" -w -l "$data_dir/server.log" start >/dev/null
   psql -h "$sock_dir" -p "$port" -U postgres -v ON_ERROR_STOP=1 -q -c "create database $test_db;"
   run() { psql -h "$sock_dir" -p "$port" -U postgres -d "$test_db" -v ON_ERROR_STOP=1 -q "$@"; }
