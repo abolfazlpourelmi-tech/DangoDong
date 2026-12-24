@@ -26,7 +26,10 @@ for attempt in $(seq 1 36); do
     adb exec-out screencap -p > evidence/player.png
     adb shell dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -2 || true
   fi
-  if grep -q 'ad_closed video' events; then break; fi
+  if grep -q 'CHECK55 show-start' events && [ ! -f evidence/after.png ]; then
+    adb exec-out screencap -p > evidence/after.png
+  fi
+  if grep -q 'ad_closed video' events && [ -f evidence/player.png ]; then break; fi
 done
 cat events | cut -c1-160 | head -100
 adb logcat -d -b crash | grep -E 'AndroidRuntime.*(Error|Exception|Caused by)' | head -8 || true
@@ -34,6 +37,7 @@ adb logcat -d | grep -Ei 'tapsell.*(failed|network error|exception|unknownhost|d
 adb shell pidof "$pkg"
 for slot in groups home expenses; do
   grep -q "ad_visible $slot" events
+  echo checking-$slot
   grep -q 'تبلیغ،' "evidence/$slot.xml"
 done
 ! grep -q 'تبلیغ،' evidence/settlement.xml || exit 1

@@ -72,3 +72,14 @@ edit(app,'  if (!fontsLoaded) {',"""
   if (!fontsLoaded) {""")
 edit('src/hooks/useAdViewport.ts','    if (r.visible !== next)',"""    if(r.top>=0)console.warn('CHECK55 bounds '+[r.top,r.height,r.offset,r.viewport-bottom,next].join(' '));
     if (r.visible !== next)""")
+edit(app,"      if (canOfferVideo && refreshed?.id", """      console.warn('CHECK55 after-save '+[canOfferVideo,refreshed?.id===storyId,AppState.currentState,Keyboard.isVisible()].join(' '));
+      if (canOfferVideo && refreshed?.id""")
+edit(app,"    if (delay === null) {","""    console.warn('CHECK55 gate '+[interrupted,settling,modalOpen,adView.foreground,delay].join(' '));
+    if (delay === null) {""")
+edit(app,"      if (settling || Keyboard.isVisible())", """      console.warn('CHECK55 launch '+[settling,Keyboard.isVisible(),elapsed()].join(' '));
+      if (settling || Keyboard.isVisible())""")
+edit(bridge,"  if (videoShowing || !active() || !video", """  console.warn('CHECK55 SDK-show '+[videoShowing,active(),!!video,fresh(),stillEligible()].join(' '));
+  if (videoShowing || !active() || !video""")
+edit(bridge,"    TapsellPlus.showInterstitialAd(id,", """    console.warn('CHECK55 show-start');
+    TapsellPlus.showInterstitialAd(id,""")
+edit(bridge,"}, () => close(false), () => close(true));", """}, () => close(false), e => {console.warn('CHECK55 show-error '+String(e?.error_message||'unknown').slice(0,70));close(true)});""")

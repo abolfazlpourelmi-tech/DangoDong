@@ -24,3 +24,12 @@ export function videoAllowed(last: string | null, now: number) {
   if (last === null) return true;
   return /^\d+$/.test(last) && Number.isSafeInteger(Number(last)) && now - Number(last) >= DAY;
 }
+
+// A successful save, sheet closing, keyboard hide and clearing the busy flag
+// can land in separate native frames. Wait briefly for the last two only.
+export const VIDEO_EXPIRES = 1800;
+export function videoDelay(elapsed: number, interrupted: boolean, settling: boolean) {
+  if (interrupted || elapsed < 0 || elapsed >= VIDEO_EXPIRES) return null;
+  if (settling) return VIDEO_EXPIRES - elapsed;
+  return Math.max(0, 650 - elapsed);
+}
