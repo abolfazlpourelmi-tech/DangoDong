@@ -1,0 +1,71 @@
+name: Verify signed Android upgrade to 54
+on:
+  push:
+    branches: [qa/upgrade-54]
+    paths: ['.github/workflows/upgrade-54.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {ver: '1.27.1', code: '52', digest: 'c9b05070cd393a319e59826d4c3613a4b7e9f90d4447510fcf20f814dc03b10d'}
+          - {ver: '1.27.2', code: '53', digest: 'bf30a1b5d521ecd90b304fa571ce31df3c7c7f2ed07a5646dc6940d426fc7a60'}
+    steps:
+      - name: Fetch signed packages and verify their identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          gh release download v${{ matrix.ver }} --repo "$REPO" -p 'dangodong-v${{ matrix.ver }}.apk' -O old.apk
+          gh run download 51432954173 --repo "$REPO" -n dangodong-v1.28.0-apk -D next
+          mv next/dangodong-v1.28.0.apk new.apk
+          echo '${{ matrix.digest }}  old.apk' | sha256sum -c -
+          echo 'ac052f9f5e0f95fe410c11b1c7e30a19725d61771157a9e98d25bf294d56ffdf  new.apk' | sha256sum -c -
+      - name: Prepare in-place upgrade test
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          cat > upgrade.sh <<'QA'
+          set -euo pipefail
+          pkg=com.dong.mobile
+          adb shell getprop ro.product.cpu.abilist
+          adb shell svc wifi disable
+          adb shell svc data disable
+          verify() {
+            adb shell dumpsys package "$pkg" > pkg.txt
+            grep -F "versionCode=$1 " pkg.txt
+            grep -E 'firstInstallTime=|userId=|appId=' pkg.txt > "$1.identity"
+            grep -q 'firstInstallTime=' "$1.identity"
+            adb shell am start -W -n "$pkg/.MainActivity" | grep 'Status: ok'
+            sleep 25
+            adb shell pidof "$pkg"
+            adb shell dumpsys activity activities > acts.txt
+            grep -E '(mResumedActivity|topResumedActivity).*com.dong.mobile' acts.txt
+            adb shell uiautomator dump /sdcard/ui.xml
+            adb shell cat /sdcard/ui.xml > ui.xml
+            grep -q 'package="com.dong.mobile"' ui.xml
+            if adb logcat -b crash -d | grep -q 'com.dong.mobile'; then exit 1; fi
+          }
+          adb install old.apk
+          verify ${{ matrix.code }}
+          adb shell am force-stop "$pkg"
+          adb install -r new.apk
+          verify 54
+          diff -u ${{ matrix.code }}.identity 54.identity
+          echo 'PASS signed offline upgrade ${{ matrix.code }} -> 54, installed identity retained, UI resumed without crash'
+          QA
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: bash upgrade.sh
