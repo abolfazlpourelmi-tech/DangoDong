@@ -43,7 +43,7 @@ jobs:
             set -eu
             adb logcat -c
             adb shell am start -W -n "$pkg/.MainActivity" | grep 'Status: ok'
-            sleep 35
+            sleep 22
             adb shell pidof "$pkg"
             adb shell dumpsys activity activities > acts.txt
             grep -Ei '(mResumedActivity|topResumedActivity|ResumedActivity).*com.dong.mobile' acts.txt
@@ -63,14 +63,15 @@ jobs:
             set -e
             echo "launch result $1: $rc"
             if [ "$rc" -ne 0 ]; then
-              adb logcat -d | grep -Ei 'fatal exception|FATAL SIGNAL|AndroidRuntime: (java|Caused by)|linker.*error|libndk_translation|SIGILL|UnsatisfiedLinkError|SIGSEGV|dlopen failed|ReactNativeJS: (TypeError|Error|ReferenceError)' | cut -c1-180 | tail -16 || true
+              adb logcat -b crash -d -v brief AndroidRuntime:E '*:S' | sed -E 's#(https?://|eyJ|sb_|[Aa]pi[Kk]ey|[Bb]earer).*#[redacted]#g' | head -40 | cut -c1-230 || true
+              adb shell dumpsys package "$pkg" | grep -E 'primaryCpuAbi|secondaryCpuAbi|nativeLibraryDir' || true
               touch "$1.failed"
             fi
           }
-          adb install old.apk
+          adb install --abi arm64-v8a old.apk
           verify ${{ matrix.code }}
           adb shell am force-stop "$pkg"
-          adb install -r new.apk
+          adb install -r --abi arm64-v8a new.apk
           verify 54
           diff -u ${{ matrix.code }}.identity 54.identity
           echo 'PackageManager retained installation identity'
