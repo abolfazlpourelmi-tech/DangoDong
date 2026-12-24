@@ -1,4 +1,4 @@
-name: DangoDong 55 Android test ads
+name: DangoDong 55 Android test ad frames
 on:
   push:
     branches: [qa/tapsell-55]
@@ -43,9 +43,10 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: 35
           arch: x86_64
           target: google_apis
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: bash scripts/test55.sh
       - uses: actions/upload-artifact@v4

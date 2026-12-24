@@ -21,15 +21,23 @@ for attempt in $(seq 1 36); do
       adb exec-out cat /sdcard/page.xml > "evidence/$scene.xml" || true
     fi
   fi
-  if grep -q 'ad_opened video' events && [ ! -f evidence/player.png ]; then
-    sleep 3
-    adb exec-out screencap -p > evidence/player.png
-    adb shell dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -2 || true
+  if grep -q 'ad_opened video' events; then
+    for frame in 1 2 3 4 5; do
+      sleep 4
+      adb exec-out screencap -p > "evidence/video-$frame.png"
+      adb shell dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -2 || true
+      adb shell dumpsys media.metrics | grep -Ei 'video/(avc|mp4v|hevc)|frames.rendered|framesRendered|frames.rendered' | grep -Eo 'video/[a-z0-9]+|frames[.]?[rR]endered[^, ]{1,15}' | head -5 || true
+    done
+    adb logcat -d | grep -Eo 'net::ERR_[A-Z_]+|Cleartext HTTP traffic|SSLHandshakeException|UnknownHostException|[a-zA-Z0-9.]+Exception: .{0,55}|No video formats found|MediaCodecVideoRenderer error' | sed -E 's#(https?://|eyJ|[a-zA-Z0-9]{24,}).*#[redacted]#g' | sort | uniq -c | head -20 || true
+    adb shell dumpsys window windows | grep -E 'mCurrentFocus' | head -1 || true
+    if adb shell dumpsys activity activities | grep -E '(topResumedActivity|mResumedActivity).*TapsellAdActivity' >/dev/null; then
+      adb shell input keyevent KEYCODE_BACK
+      sleep 2
+    fi
+    adb exec-out screencap -p > evidence/return.png
+    adb logcat -d -v brief ReactNativeJS:V '*:S' | grep -o 'CHECK55 .*' > events || true
+    break
   fi
-  if grep -q 'CHECK55 show-start' events && [ ! -f evidence/after.png ]; then
-    adb exec-out screencap -p > evidence/after.png
-  fi
-  if grep -q 'ad_closed video' events && [ -f evidence/player.png ]; then break; fi
 done
 cat events | cut -c1-160 | head -100
 adb logcat -d -b crash | grep -E 'AndroidRuntime.*(Error|Exception|Caused by)' | head -8 || true
@@ -44,7 +52,16 @@ done
 test -s evidence/settlement.xml
 grep -q 'expense_added' events
 grep -q 'ad_opened video' events
-test -s evidence/player.png
+test -s evidence/video-5.png
+grep -q 'ad_closed video' events
+adb shell dumpsys activity activities | grep -E '(topResumedActivity|mResumedActivity).*com.dong.mobile/.MainActivity'
+python3 - <<'PYCODE'
+import pathlib,struct,zlib
+frames = list(pathlib.Path("evidence").glob("video-*.png"))
+sizes=[f.stat().st_size for f in frames]
+print('Frame byte counts', sizes)
+assert max(sizes)>45000, 'Suspected empty ad. Require visual verification'
+PYCODE
 test "$(grep -c 'ad_opened video' events)" = 1
 test "$(grep -c 'ad_cta' events || true)" = 0
 echo 'PASS: cards, settlement exclusion, saved expense and SDK video open'
