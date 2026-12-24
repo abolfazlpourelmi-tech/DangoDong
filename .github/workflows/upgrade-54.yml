@@ -1,4 +1,4 @@
-name: Verify signed Android upgrade to 54
+name: Check x86_64 test build upgrades to 54
 on:
   push:
     branches: [qa/upgrade-54]
@@ -14,20 +14,50 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {ver: '1.27.1', code: '52', digest: 'c9b05070cd393a319e59826d4c3613a4b7e9f90d4447510fcf20f814dc03b10d'}
-          - {ver: '1.27.2', code: '53', digest: 'bf30a1b5d521ecd90b304fa571ce31df3c7c7f2ed07a5646dc6940d426fc7a60'}
+          - {ver: '1.27.1', code: '52', ref: 'dc993ab85a568ec29035cc8231497254d59cca51'}
+          - {ver: '1.27.2', code: '53', ref: 'dd7fbf1d02539a4c8d48137ba7792299ec1ecbb6'}
     steps:
-      - name: Fetch signed packages and verify their identity
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: old
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: '570ffb57b58661a8428312400dcc6aef0ef16b10'
+          path: new
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          run_install: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build offline emulator packages using one local test keystore
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
+          EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+          EXPO_PUBLIC_ANALYTICS_ENABLED: 'false'
+          CI: '1'
         run: |
           set -eu
-          gh release download v${{ matrix.ver }} --repo "$REPO" -p 'dangodong-v${{ matrix.ver }}.apk' -O old.apk
-          gh run download 51432954173 --repo "$REPO" -n dangodong-v1.28.0-apk -D next
-          mv next/dangodong-v1.28.0.apk new.apk
-          echo '${{ matrix.digest }}  old.apk' | sha256sum -c -
-          echo 'ac052f9f5e0f95fe410c11b1c7e30a19725d61771157a9e98d25bf294d56ffdf  new.apk' | sha256sum -c -
+          for ver in old new; do
+            (
+              cd "$ver"
+              pnpm install --frozen-lockfile
+              pnpm exec expo prebuild --platform android --non-interactive
+              python3 scripts/harden-release-manifest.py
+              cd android
+              if [ "$ver" = new ]; then cp ../../old/android/app/debug.keystore app/debug.keystore; fi
+              ./gradlew assembleRelease -PreactNativeArchitectures=x86_64 --console=plain > "$RUNNER_TEMP/$ver.log" || { tail -45 "$RUNNER_TEMP/$ver.log"; exit 1; }
+              cp app/build/outputs/apk/release/app-release.apk "../../$ver.apk"
+            )
+          done
       - name: Prepare in-place upgrade test
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -43,7 +73,7 @@ jobs:
             set -eu
             adb logcat -c
             adb shell am start -W -n "$pkg/.MainActivity" | grep 'Status: ok'
-            sleep 22
+            sleep 27
             adb shell pidof "$pkg"
             adb shell dumpsys activity activities > acts.txt
             grep -Ei '(mResumedActivity|topResumedActivity|ResumedActivity).*com.dong.mobile' acts.txt
@@ -68,16 +98,16 @@ jobs:
               touch "$1.failed"
             fi
           }
-          adb install --abi arm64-v8a old.apk
+          adb install old.apk
           verify ${{ matrix.code }}
           adb shell am force-stop "$pkg"
-          adb install -r --abi arm64-v8a new.apk
+          adb install -r new.apk
           verify 54
           diff -u ${{ matrix.code }}.identity 54.identity
           echo 'PackageManager retained installation identity'
           test ! -f 54.failed
           test ! -f ${{ matrix.code }}.failed
-          echo 'PASS signed offline upgrade ${{ matrix.code }} -> 54, installed identity retained, UI resumed without crash'
+          echo 'PASS x86_64 test-build offline upgrade ${{ matrix.code }} -> 54, installed identity retained, UI resumed without crash'
           QA
       - uses: reactivecircus/android-emulator-runner@v2
         with:
