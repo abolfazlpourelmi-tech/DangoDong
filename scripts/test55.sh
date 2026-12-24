@@ -1,4 +1,6 @@
 set -eu
+test "$GITHUB_RUN_ATTEMPT" = 1
+test "$(date -u +%s)" -lt "$(date -u -d '2026-12-24 11:15:00 UTC' +%s)"
 pkg=com.dong.mobile
 adb shell wm size 1080x2340
 adb shell wm density 360
@@ -9,7 +11,7 @@ adb logcat -G 16M
 adb logcat -c
 adb shell am start -W -n "$pkg/.MainActivity" | grep 'Status: ok'
 mkdir -p evidence
-for attempt in $(seq 1 36); do
+for attempt in $(seq 1 26); do
   sleep 3
   adb logcat -d -v brief ReactNativeJS:V '*:S' | grep -o 'CHECK55 .*' > events || true
   if ! adb shell pidof "$pkg" > /dev/null; then echo 'Process ended'; break; fi
@@ -22,7 +24,7 @@ for attempt in $(seq 1 36); do
     fi
   fi
   if grep -q 'ad_opened video' events; then
-    for frame in 1 2 3 4 5; do
+    for frame in 1 2 3 4 5 6 7 8; do
       sleep 4
       adb exec-out screencap -p > "evidence/video-$frame.png"
       adb shell dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -2 || true
@@ -43,13 +45,8 @@ cat events | cut -c1-160 | head -100
 adb logcat -d -b crash | grep -E 'AndroidRuntime.*(Error|Exception|Caused by)' | head -8 || true
 adb logcat -d | grep -Ei 'tapsell.*(failed|network error|exception|unknownhost|denied|timeout|initialize|no ad)' | sed -E 's#(https?://|eyJ|[a-zA-Z0-9]{24,}).*#[redacted]#g' | head -15 | cut -c1-160 || true
 adb shell pidof "$pkg"
-for slot in groups home expenses; do
-  grep -q "ad_visible $slot" events
-  echo checking-$slot
-  grep -q 'تبلیغ،' "evidence/$slot.xml"
-done
-! grep -q 'تبلیغ،' evidence/settlement.xml || exit 1
-test -s evidence/settlement.xml
+test "$(grep -c 'ad_requested video' events)" = 1
+test "$(grep -c -E 'ad_requested (groups|expenses|home)' events || true)" = 0
 grep -q 'expense_added' events
 grep -q 'ad_opened video' events
 test -s evidence/video-5.png
@@ -64,4 +61,4 @@ assert max(sizes)>45000, 'Suspected empty ad. Require visual verification'
 PYCODE
 test "$(grep -c 'ad_opened video' events)" = 1
 test "$(grep -c 'ad_cta' events || true)" = 0
-echo 'PASS: cards, settlement exclusion, saved expense and SDK video open'
+echo 'PASS: single publisher test video on save, no native requests, SDK close and return'

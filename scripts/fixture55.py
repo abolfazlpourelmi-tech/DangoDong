@@ -1,4 +1,4 @@
-"""CI-only. Use the official Tapsell React Native sample IDs, no backend credentials.
+"""CI-only. One video request with new zone in publisher test mode, no native ads and no backend credentials.
 https://github.com/tapsellorg/TapsellPlusSDK-ReactNativeSample/blob/master/app/Constants.js
 """
 from pathlib import Path
@@ -10,14 +10,9 @@ def edit(path, old, new):
  p.write_text(s.replace(old,new))
 app='App.tsx'
 bridge='src/tapsellAds.native.ts'
-p=Path('src/adPolicy.ts')
-s,n=re.subn(r"(home|groups|expenses|video): '[0-9a-f]{24}'",lambda m:m[1]+": '"+('5cfaa942e8d17f0001ffb292' if m[1]=='video' else '5cfaa9deaede570001d5553a')+"'",p.read_text())
-assert n==4
-p.write_text(s)
-p=Path(bridge)
-s,n=re.subn("const APP_KEY = '[a-z]+';", "const APP_KEY = 'alsoatsrtrotpqacegkehkaiieckldhrgsbspqtgqnbrrfccrtbdomgjtahflchkqtqosa';",p.read_text())
-assert n==1
-p.write_text(s)
+# Only the unreleased video zone is in test mode. Never request a native zone.
+edit('src/hooks/useAdViewport.ts', '      cancel = requestCard(slot, ad => setCard({key, ad}));', '      return;')
+assert '6b2cef309ad10c590cd593fe' in Path('src/adPolicy.ts').read_text()
 edit(bridge,"if (!linked() || __DEV__) return false;", """console.warn('CHECK55 bridge '+String(linked())+' dev '+String(__DEV__));
   if (!linked() || __DEV__) return false;""")
 edit(bridge,"const fail = () => {","""const fail = (err?:any) => {
@@ -55,10 +50,10 @@ edit(app,'  if (!fontsLoaded) {',"""
     if (!fontsLoaded || !storyId || !storiesHome || qaStart.current) return;
     qaStart.current=true;
     console.warn('CHECK55 scene groups');
-    setTimeout(()=>{console.warn('CHECK55 scene home');setStoriesHome(false);setTab('home')},23000);
-    setTimeout(()=>{console.warn('CHECK55 scene expenses');setTab('expenses')},45000);
-    setTimeout(()=>{console.warn('CHECK55 scene settlement');setTab('settlement')},67000);
-    setTimeout(()=>{console.warn('CHECK55 scene entry');setTab('home')},73000);
+    setTimeout(()=>{console.warn('CHECK55 scene home');setStoriesHome(false);setTab('home')},3000);
+    setTimeout(()=>{console.warn('CHECK55 scene expenses');setTab('expenses')},5000);
+    setTimeout(()=>{console.warn('CHECK55 scene settlement');setTab('settlement')},9000);
+    setTimeout(()=>{console.warn('CHECK55 scene entry');setTab('home')},17000);
   },[fontsLoaded,storyId,storiesHome]);
   const qaEntry = useRef(false);
   useEffect(()=>{
@@ -66,7 +61,7 @@ edit(app,'  if (!fontsLoaded) {',"""
     if (qaEntry.current && tab==='home' && !storiesHome && !qaSave.current) {
       qaSave.current=true;
       openExpenseModal();setAmount('2000');
-      setTimeout(()=>qaAction.current(),18000);
+      setTimeout(()=>qaAction.current(),29000);
     }
   },[storiesHome,tab]);
   if (!fontsLoaded) {""")
