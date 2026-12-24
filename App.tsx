@@ -2,7 +2,7 @@ import {ShareSummary} from './src/components/ShareSummary';
 import {installUrl,inviteCodeFromUrl,summary} from './src/features/sharing';
 import {useReminder} from './src/hooks/useReminder';
 import {Linking, AppState} from 'react-native';
-import {slotFor} from './src/adPolicy';
+import {slotFor, videoDelay, VIDEO_EXPIRES} from './src/adPolicy';
 import {useAdViewport} from './src/hooks/useAdViewport';
 import {light as C, dark, F, usePalette} from './src/theme/tokens';
 import {lightStyles as styles,lightStyles as baseStyles, darkStyles} from './src/theme/styles';
@@ -1026,10 +1026,12 @@ function DongoApp() {
     return () => clearInterval(timer);
   }, [phoneOtpExpiresAt]);
 
-  const adBlocked = storyModal || joinModal || storySwitcher || finishModal || notificationsModal
+  const modalOpen = storyModal || joinModal || storySwitcher || finishModal || notificationsModal
     || expenseDetailsModal || expenseModal || memberModal || editMemberModal || deleteStoryModal
     || signOutModal || !!deleteMemberTarget || !!pendingTransfer || !!deleteExpenseTarget
-    || familyInfoModal || keyboardVisible || cloudBusy;
+    || familyInfoModal;
+  const settling = keyboardVisible || cloudBusy;
+  const adBlocked = modalOpen || settling;
   const screen = storyId + tab + String(storiesHome);
   const slot = slotFor(storiesHome ? 'groups' : tab,
     storiesHome ? stories.some(s => s.expenses.length > 0) : (tab === 'expenses' ? filteredExpenses : expenses).length > 0,
@@ -1042,17 +1044,22 @@ function DongoApp() {
   }, [canOfferVideo, expenseModal, editingExpense, adView.foreground]);
   useEffect(() => {
     if (!videoOpportunity) return;
-    if (videoOpportunity.story !== storyId || !canOfferVideo || tab !== 'home' || adBlocked || !adView.foreground) {
+    const interrupted = videoOpportunity.story !== storyId || !canOfferVideo || tab !== 'home'
+      || modalOpen || !adView.foreground;
+    const elapsed = () => Date.now() - videoOpportunity.at;
+    const delay = videoDelay(elapsed(), interrupted, settling);
+    if (delay === null) {
       setVideoOpportunity(null);
       return;
     }
     let valid = true;
     const timer = setTimeout(() => {
-      void showExpenseInterstitial(() => valid && Date.now() - videoOpportunity.at < 1600)
+      if (settling || Keyboard.isVisible()) { setVideoOpportunity(null); return; }
+      void showExpenseInterstitial(() => valid && elapsed() < VIDEO_EXPIRES && !Keyboard.isVisible())
         .finally(() => { if (valid) setVideoOpportunity(null); });
-    }, 650);
+    }, delay);
     return () => { valid = false; clearTimeout(timer); };
-  }, [videoOpportunity, storyId, canOfferVideo, tab, adBlocked, adView.foreground]);
+  }, [videoOpportunity, storyId, canOfferVideo, tab, modalOpen, settling, adView.foreground]);
 
   /**
    * Ordered topmost-first, because these modals stack. The explainer and the
@@ -1579,6 +1586,7 @@ function DongoApp() {
       sheetCommitted.current.expense = true;
       track('expense_added', { category, split: splitMode, people: nextExpense.participantPersonCount ?? 0 });
       const refreshed = await syncFromCloud(storyId);
+      Keyboard.dismiss();
       setExpenseModal(false);
       setTab('home');
       showToast('خرج ثبت شد');

@@ -143,3 +143,13 @@ test('storage failure, navigation, and SDK exceptions skip the video',async()=>{
     assert.ok(!calls.includes('movie'));
   }
 });
+test('a closing keyboard or pending save cannot immediately discard an eligible opportunity',()=>{
+  assert.equal(policy.videoDelay(0,false,true),1800);
+  assert.equal(policy.videoDelay(150,false,false),500);
+  assert.equal(policy.videoDelay(800,false,false),0);
+  assert.equal(policy.videoDelay(1790,false,true),10);
+  assert.equal(policy.videoDelay(1800,false,false),null);
+  assert.equal(policy.videoDelay(50,true,true),null);
+  assert.equal(policy.videoDelay(300,true,false),null);
+  assert.equal(policy.videoDelay(-100,false,false),null);
+});
