@@ -1,7 +1,9 @@
 import {ShareSummary} from './src/components/ShareSummary';
 import {installUrl,inviteCodeFromUrl,summary} from './src/features/sharing';
 import {useReminder} from './src/hooks/useReminder';
-import {Linking} from 'react-native';
+import {Linking, AppState} from 'react-native';
+import {slotFor} from './src/adPolicy';
+import {useAdViewport} from './src/hooks/useAdViewport';
 import {light as C, dark, F, usePalette} from './src/theme/tokens';
 import {lightStyles as styles,lightStyles as baseStyles, darkStyles} from './src/theme/styles';
 import {useReducedMotion} from './src/hooks/useReducedMotion';
@@ -82,14 +84,10 @@ import { displayablePhone, toIranPhone, toLatinDigits } from './src/phone';
 import { supabase, isLocalWebPreview } from './src/supabase';
 import {
   type AdDiagnostics,
-  type NativeAdContent,
-  clearNativeAd,
   getAdDiagnostics,
-  loadNativeAd,
   preloadExpenseInterstitial,
   reportNativeAdClick,
   retryAds,
-  setNativeAdListener,
   showExpenseInterstitial,
 } from './src/tapsellAds';
 import {
@@ -387,8 +385,7 @@ function DongoApp() {
 
   const insets = useSafeAreaInsets();
   const { keyboardVisible, keyboardInset, windowHeight } = useKeyboardInset();
-  // One creative for the session, rendered on whichever screen is in front.
-  const [screenAd, setScreenAd] = useState<NativeAdContent | null>(null);
+  const [videoOpportunity, setVideoOpportunity] = useState<{story: string; at: number} | null>(null);
 
   // Edge-to-edge means the system navigation bar sits on top of the app, so the
   // bottom inset has to be reserved by hand or content hides underneath it.
@@ -1029,29 +1026,33 @@ function DongoApp() {
     return () => clearInterval(timer);
   }, [phoneOtpExpiresAt]);
 
-  // Subscribing is platform-agnostic; only the fetching is Android-only.
+  const adBlocked = storyModal || joinModal || storySwitcher || finishModal || notificationsModal
+    || expenseDetailsModal || expenseModal || memberModal || editMemberModal || deleteStoryModal
+    || signOutModal || !!deleteMemberTarget || !!pendingTransfer || !!deleteExpenseTarget
+    || familyInfoModal || keyboardVisible || cloudBusy;
+  const screen = storyId + tab + String(storiesHome);
+  const slot = slotFor(storiesHome ? 'groups' : tab,
+    storiesHome ? stories.some(s => s.expenses.length > 0) : (tab === 'expenses' ? filteredExpenses : expenses).length > 0,
+    !!storyName && complete && (Platform.OS === 'android' || isLocalWebPreview));
+  const adView = useAdViewport(screen, slot, adBlocked || !!videoOpportunity, insets.bottom + 104);
+  const canOfferVideo = Platform.OS === 'android' && !storiesHome && complete && !!currentMember?.userId
+    && expenses.some(e => e.createdById === currentMember?.userId);
   useEffect(() => {
-    setNativeAdListener(setScreenAd);
-    return () => {
-      setNativeAdListener(null);
-      clearNativeAd();
-    };
-  }, []);
-
+    if (canOfferVideo && expenseModal && !editingExpense && adView.foreground) void preloadExpenseInterstitial();
+  }, [canOfferVideo, expenseModal, editingExpense, adView.foreground]);
   useEffect(() => {
-    if (Platform.OS !== 'android') return;
-    void preloadExpenseInterstitial();
-  }, []);
-
-  // Requested once rather than per screen. Only one screen is ever visible, so
-  // re-requesting on every tab change would buy no extra impressions — Tapsell
-  // counts the impression when the creative is shown — and would only add
-  // traffic and a flicker each time the reader moves.
-  useEffect(() => {
-    // The web module is a no-op off localhost, so this needs no platform gate:
-    // on a phone it reaches Tapsell, in the preview it draws the stand-in.
-    void loadNativeAd();
-  }, []);
+    if (!videoOpportunity) return;
+    if (videoOpportunity.story !== storyId || !canOfferVideo || tab !== 'home' || adBlocked || !adView.foreground) {
+      setVideoOpportunity(null);
+      return;
+    }
+    let valid = true;
+    const timer = setTimeout(() => {
+      void showExpenseInterstitial(() => valid && Date.now() - videoOpportunity.at < 1600)
+        .finally(() => { if (valid) setVideoOpportunity(null); });
+    }, 650);
+    return () => { valid = false; clearTimeout(timer); };
+  }, [videoOpportunity, storyId, canOfferVideo, tab, adBlocked, adView.foreground]);
 
   /**
    * Ordered topmost-first, because these modals stack. The explainer and the
@@ -1577,12 +1578,14 @@ function DongoApp() {
       if (!expenses.length) track('first_expense_added');
       sheetCommitted.current.expense = true;
       track('expense_added', { category, split: splitMode, people: nextExpense.participantPersonCount ?? 0 });
-      await syncFromCloud(storyId);
+      const refreshed = await syncFromCloud(storyId);
       setExpenseModal(false);
       setTab('home');
       showToast('خرج ثبت شد');
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      if (expenses.length > 0) void showExpenseInterstitial();
+      if (canOfferVideo && refreshed?.id === storyId && AppState.currentState === 'active') {
+        setVideoOpportunity({story:storyId, at:Date.now()});
+      }
     } catch (error) {
       showError(reportedError(error, 'ثبت خرج ناموفق بود', 'expense_save'));
     } finally {
@@ -2186,7 +2189,7 @@ function DongoApp() {
                 </AppText>
                 {adInfo.interstitial.lastError ? <AppText style={styles.adPanelError} selectable>{adInfo.interstitial.lastError}</AppText> : null}
                 <AppText style={styles.adPanelRow}>
-                  کارت همسان: {adInfo.nativeAd.loaded ? 'روی صفحه ✓' : adInfo.nativeAd.requesting ? 'در حال درخواست…' : 'نیامده'}
+                  کارت همسان: {adInfo.nativeAd.loaded ? 'دریافت شد ✓' : adInfo.nativeAd.requesting ? 'در حال درخواست…' : 'نیامده'}
                 </AppText>
                 {adInfo.nativeAd.lastError ? <AppText style={styles.adPanelError} selectable>{adInfo.nativeAd.lastError}</AppText> : null}
                 {!adInfo.interstitial.lastError && !adInfo.nativeAd.lastError && (
@@ -2194,7 +2197,7 @@ function DongoApp() {
                 )}
               </>
             ) : <AppText style={styles.adPanelHint}>در حال خواندن…</AppText>}
-            <Pressable accessibilityRole="button" onPress={() => { retryAds(); showToast('درخواست تبلیغ دوباره فرستاده شد'); }} style={styles.adPanelButton}>
+            <Pressable accessibilityRole="button" onPress={() => { retryAds(); showToast('آمادگی ویدئو بررسی شد'); }} style={styles.adPanelButton}>
               <AppText style={styles.adPanelButtonText}>تلاش دوباره</AppText>
             </Pressable>
             <AppText style={styles.adPanelHint}>این پنل فقط برای عیب‌یابی است. اگر خطایی اینجا بود، همان متن را برای پشتیبانی بفرست.</AppText>
@@ -2298,35 +2301,33 @@ function DongoApp() {
     );
   }
 
-  /**
-   * Always labelled «تبلیغ», always inside the page's own scroll, never pinned
-   * over anything. Rendered by the app rather than placed by the SDK, which is
-   * the only way an ad can appear on every screen here without landing on top
-   * of the navigation.
-   */
   function renderAdCard() {
-    if (!screenAd) return null;
+    if (!slot) return null;
+    const ad = adView.ad;
+    const hint = slot === 'groups' ? 'برای دورهمی بعدی از فهرست افراد یک گروه قبلی استفاده کن.'
+      : slot === 'expenses' ? 'برای مشاهدهٔ جزئیات و سهم هر نفر، روی خرج بزن.'
+      : 'از بخش تسویه می‌توانی خلاصهٔ حساب را پیش از ارسال مرور کنی.';
     return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`تبلیغ: ${screenAd.title ?? ''}`}
-        onPress={() => reportNativeAdClick(screenAd.responseId)}
-        style={({ pressed }) => [styles.adCard, pressed && styles.pressed]}
-      >
-        {screenAd.iconUrl || screenAd.imageUrl
-          ? <Image source={{ uri: screenAd.iconUrl ?? screenAd.imageUrl }} style={styles.adCardImage} resizeMode="cover" />
-          : null}
-        <View style={styles.adCardCopy}>
-          <View style={styles.adCardTitleRow}>
-            <View style={styles.adCardTag}><AppText style={styles.adCardTagText}>تبلیغ</AppText></View>
-            <AppText numberOfLines={1} style={styles.adCardTitle}>{screenAd.title ?? 'پیشنهاد ویژه'}</AppText>
+      <View onLayout={adView.onSlotLayout} style={[styles.adCard, {minHeight:compact ? 144 : 100}, compact && ad && {flexDirection:'column',alignItems:'stretch'}]}>
+        {ad ? <>
+          {ad.iconUrl && !compact ? <Image source={{uri:ad.iconUrl}} accessible={false} style={styles.adCardImage} resizeMode="contain" /> : null}
+          <View style={styles.adCardCopy}>
+            <View style={styles.adCardTitleRow}>
+              <View style={styles.adCardTag}><AppText style={styles.adCardTagText}>تبلیغ</AppText></View>
+              <AppText numberOfLines={1} style={styles.adCardTitle}>{ad.title}</AppText>
+            </View>
+            {ad.description ? <AppText numberOfLines={2} style={styles.adCardText}>{ad.description}</AppText> : null}
           </View>
-          {screenAd.description ? <AppText numberOfLines={2} style={styles.adCardText}>{screenAd.description}</AppText> : null}
-        </View>
-        {screenAd.callToAction
-          ? <View style={styles.adCardCta}><AppText style={styles.adCardCtaText}>{screenAd.callToAction}</AppText></View>
-          : <ChevronLeft size={18} color={C.purpleDark} />}
-      </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel={`تبلیغ، ${ad.title}، ${ad.callToAction}`}
+            onPress={() => reportNativeAdClick(ad.responseId)}
+            style={({pressed}) => [styles.adCardCta, compact && {maxWidth:'100%', width:'100%'}, pressed && styles.pressed]}>
+            <AppText numberOfLines={1} style={styles.adCardCtaText}>{ad.callToAction}</AppText>
+          </Pressable>
+        </> : <>
+          <Sparkles size={20} color={C.purpleDark} />
+          <AppText style={[styles.adCardText,{flex:1}]}>{hint}</AppText>
+        </>}
+      </View>
     );
   }
 
@@ -2376,6 +2377,7 @@ function DongoApp() {
           </View>
         </View>
 
+        {renderAdCard()}
         <View style={styles.sectionHead}>
           {!storyCompleted ? <Pressable accessibilityRole="button" onPress={openNewMemberModal} style={styles.textButton}>
             <Plus size={15} color={C.purpleDark} /><AppText style={styles.textButtonLabel}>افزودن نفر</AppText>
@@ -2824,7 +2826,7 @@ function DongoApp() {
         <Pressable accessibilityRole="button" accessibilityLabel={`اعلان‌ها، ${faNumber.format(notificationItems.length)} مورد`} onPress={() => setNotificationsModal(true)} style={styles.iconButton}><Bell size={21} color={C.ink} />{notificationItems.length > 0 && <View style={styles.notificationBadge}><AppText style={styles.notificationBadgeText}>{faNumber.format(notificationItems.length)}</AppText></View>}</Pressable>
       </View>
 
-      <ScrollView key={storyId+tab+String(storiesHome)} contentContainerStyle={styles.content} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+      <ScrollView key={screen} {...adView.scrollProps} contentContainerStyle={styles.content} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         {storiesHome ? renderStoriesDashboard() : (
           <>
             {tab === 'home' && renderHome()}
@@ -2833,7 +2835,7 @@ function DongoApp() {
             {tab === 'account' && renderAccount()}
           </>
         )}
-        {expenses.length>0 && tab!=='settlement' && renderAdCard()}
+        {(storiesHome || tab === 'expenses') && renderAdCard()}
         {/* Extra room so account fields stay scrollable above the keyboard. */}
         <View style={{ height: (keyboardVisible ? keyboardInset : insets.bottom) + 118 }} />
       </ScrollView>

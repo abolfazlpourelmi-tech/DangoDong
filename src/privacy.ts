@@ -1,5 +1,6 @@
 // Only product-defined enums and bounded counts may cross the SDK boundary.
 const choices: Record<string, string[]> = {
+  placement: ['groups','home','expenses','video'],
   tab: ['home','account','settlement','expenses'], view: ['stories','story'],
   template: ['restaurant','trip','cooking','shopping','other'],
   split: ['person','family','equal','itemized','custom'],

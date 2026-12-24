@@ -10,6 +10,7 @@
  * Names are stable: renaming one splits its history in AppMetrica.
  */
 export type AnalyticsEvent =
+  | 'ad_requested' | 'ad_received' | 'ad_visible' | 'ad_cta' | 'ad_opened' | 'ad_closed' | 'ad_failed'
   | 'app_opened' | 'onboarding_started' | 'onboarding_completed'
   | 'story_creation_started' | 'first_expense_started' | 'first_expense_added'
   | 'settlement_shared' | 'settlement_completed' | 'second_story_created'

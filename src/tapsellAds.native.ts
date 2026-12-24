@@ -1,285 +1,172 @@
-import { NativeModules } from 'react-native';
+import {AppState, NativeModules, Platform} from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import TapsellPlus from 'react-native-tapsell-plus';
+import {track} from './analytics';
+import {CARD_COOLDOWN, videoAllowed, zones, type Slot} from './adPolicy';
+import type {AdDiagnostics, NativeAdContent} from './tapsellAds';
 
-/**
- * These come from the Tapsell publisher dashboard at app.tapsell.ir, under the
- * دنگودونگ app: the "کلید تپسل" and the two ad zones registered there,
- * «پس از ثبت هزینه» (ویدئو آنی) and «نوار زیر وضعیت حساب» (بنر استاندارد).
- *
- * The app previously used the Tapsell Mediation SDK, which is a separate
- * product with its own dashboard and its own UUID-shaped keys. This account has
- * no Mediation platform, so those requests could never match anything and every
- * slot came back empty. They are client-side identifiers and already readable
- * inside the shipped APK, so there is nothing secret about them.
- */
 const APP_KEY = 'dqihompffbhoojnktithkstseikdnislmqntlhibcqflgggoijpkanodelbjnfejtbfhqi';
-const EXPENSE_INTERSTITIAL_ZONE_ID = '6a7e3fb7c946be46b1574ee5';
-// A native ("بنر همسان") zone, not a standard banner, and the reason is worth
-// keeping: a standard banner is a view the SDK pins to a screen edge by
-// gravity. In this app that edge is already taken — the floating bottom nav
-// sits there, and under edge-to-edge the banner's own bottom lands behind the
-// system navigation bar. A banner on every screen would therefore cover the
-// navigation on every screen. A native zone hands back the raw creative
-// instead, which the app renders as its own card wherever it belongs.
-//
-// One zone serves every screen. Only one screen is visible at a time, so a
-// separate zone per screen would only split the reporting.
-const NATIVE_ZONE_ID = '6a83374bb471e817c86ad892';
-
-/**
- * The SDK needs a moment to reach Tapsell's servers, so a request fired in the
- * first moments after a cold start can arrive too early. One attempt is not
- * enough — a single early miss would otherwise mean no ads all session.
- */
-const RETRY_DELAYS_MS = [4_000, 15_000, 45_000];
-
-type AdKind = 'interstitial' | 'native';
-
-const lastFailure: Partial<Record<AdKind, string>> = {};
-
-export type AdDiagnostics = {
-  /** False means autolinking did not register the native module at all. */
-  moduleLinked: boolean;
-  interstitial: { ready: boolean; requesting: boolean; lastError?: string };
-  nativeAd: { loaded: boolean; requesting: boolean; lastError?: string };
+const LAST_VIDEO = '@dong/tapsell/video-v1';
+const linked = () => Platform.OS === 'android' && Boolean(NativeModules.RNTapsellPlus);
+const active = () => AppState.currentState === 'active';
+const stats: AdDiagnostics = {
+  moduleLinked: linked(),
+  interstitial: {ready:false, requesting:false},
+  nativeAd: {loaded:false, requesting:false},
 };
-
-function describe(reason: unknown) {
-  if (typeof reason === 'string') return reason;
-  if (reason && typeof reason === 'object') {
-    const event = reason as { error_message?: string; message?: string };
-    if (event.error_message) return event.error_message;
-    if (event.message) return event.message;
-  }
-  return String(reason);
+export function getAdDiagnostics(): AdDiagnostics {
+  return {...stats, interstitial:{...stats.interstitial}, nativeAd:{...stats.nativeAd}};
 }
-
-function note(kind: AdKind, stage: string, reason: unknown) {
-  const message = describe(reason);
-  lastFailure[kind] = `${stage}: ${message}`;
-  console.warn(`[tapsell] ${kind} ${stage} failed — ${message}`);
-}
-
-function clearNote(kind: AdKind) {
-  delete lastFailure[kind];
-}
-
-// ------------------------------------------------------------- lifecycle --
-
-let initialised = false;
-
-/** Safe to call repeatedly; only the first call reaches the SDK. */
-function ensureInitialised() {
-  if (initialised) return;
-  try {
+let initialized = false;
+function initialize() {
+  if (!linked() || __DEV__) return false;
+  if (!initialized) {
     TapsellPlus.initialize(APP_KEY);
-    initialised = true;
-  } catch (error) {
-    note('interstitial', 'initialize', error);
+    initialized = true;
   }
+  return true;
 }
 
-// ----------------------------------------------------------- interstitial --
-
-let interstitialResponseId: string | null = null;
-let interstitialRequest: Promise<void> | null = null;
-let interstitialAttempt = 0;
-let interstitialTimer: ReturnType<typeof setTimeout> | null = null;
-
-function scheduleInterstitialRetry() {
-  const delay = RETRY_DELAYS_MS[interstitialAttempt];
-  if (delay === undefined) return; // Give up until something asks again.
-  interstitialAttempt += 1;
-  if (interstitialTimer) clearTimeout(interstitialTimer);
-  interstitialTimer = setTimeout(() => {
-    interstitialTimer = null;
-    void preloadExpenseInterstitial();
-  }, delay);
-}
-
-export function preloadExpenseInterstitial(): Promise<void> {
-  ensureInitialised();
-  if (interstitialResponseId) return Promise.resolve();
-  if (interstitialRequest) return interstitialRequest;
-
-  interstitialRequest = Promise.resolve(TapsellPlus.requestInterstitialAd(EXPENSE_INTERSTITIAL_ZONE_ID))
-    .then((responseId) => {
-      interstitialResponseId = responseId;
-      interstitialAttempt = 0;
-      clearNote('interstitial');
-    })
-    .catch((error: unknown) => {
-      interstitialResponseId = null;
-      note('interstitial', 'request', error);
-      scheduleInterstitialRetry();
-    })
-    .finally(() => {
-      interstitialRequest = null;
-    });
-
-  return interstitialRequest;
-}
-
-export async function showExpenseInterstitial(): Promise<boolean> {
-  ensureInitialised();
-  if (!interstitialResponseId) {
-    // Nothing cached: start filling for next time rather than blocking now.
-    void preloadExpenseInterstitial();
-    return false;
-  }
-
-  const responseId = interstitialResponseId;
-  interstitialResponseId = null;
-
+async function timed<T>(task: Promise<T>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    TapsellPlus.showInterstitialAd(
-      responseId,
-      () => clearNote('interstitial'),
-      () => {
-        interstitialAttempt = 0;
-        void preloadExpenseInterstitial();
-      },
-      (event) => {
-        note('interstitial', 'show', event);
-        interstitialAttempt = 0;
-        void preloadExpenseInterstitial();
-      },
-    );
-    return true;
-  } catch (error) {
-    note('interstitial', 'show', error);
-    void preloadExpenseInterstitial();
-    return false;
+    return await Promise.race([task, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout')), 12000);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+const validId = (id: string) => typeof id === 'string' && id.trim().length > 0;
+const recentlyShown: Partial<Record<Slot, number>> = {};
+let stopCard: (() => void) | undefined;
+let current: {id: string; slot: Slot; clicked: boolean} | undefined;
+let videoShowing = false;
+
+// Only called when the slot is visible. An obsolete promise or callback must
+// never show a creative on a different screen, or report a stale click.
+export function requestCard(slot: Slot, receive: (ad: NativeAdContent) => void) {
+  stopCard?.();
+  let disposed = false;
+  let attempt = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const state = stats.nativeAd;
+  const eligible = () => !disposed && active() && !videoShowing;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    clearTimeout(timer);
+    state.loaded = state.requesting = false;
+    current = undefined;
+    stopCard = undefined;
+  };
+  stopCard = dispose;
+  async function load() {
+    if (!eligible()) return;
+    const generation = ++attempt;
+    let finished = false;
+    const live = () => eligible() && !finished && generation === attempt;
+    const fail = () => {
+      if (disposed || finished || generation !== attempt) return;
+      finished = true;
+      clearTimeout(timer);
+      state.requesting = false;
+      state.lastError = 'کارت دریافت نشد';
+      track('ad_failed', {placement:slot});
+      if (eligible() && attempt < 3) timer = setTimeout(load, attempt === 1 ? 5000 : 30000);
+    };
+    try {
+      if (!initialize()) return;
+      state.requesting = true;
+      track('ad_requested', {placement:slot});
+      const id = await timed(TapsellPlus.requestNativeAd(zones[slot]));
+      if (!live()) return;
+      if (!validId(id)) return fail();
+      timer = setTimeout(fail, 8000);
+      TapsellPlus.showNativeAd(id, event => {
+        if (!live()) return;
+        if (typeof event?.title !== 'string' || !event.title.trim() || (event.response_id && event.response_id !== id)) return fail();
+        clearTimeout(timer);
+        finished = true;
+        state.requesting = false;
+        state.loaded = true;
+        state.lastError = undefined;
+        recentlyShown[slot] = Date.now();
+        current = {id, slot, clicked:false};
+        receive({responseId:id, title:event.title.trim(), description:typeof event.description === 'string' ? event.description : undefined,
+          callToAction:(typeof event.call_to_action_text === 'string' && event.call_to_action_text.trim()) || 'مشاهده',
+          iconUrl:typeof event.icon_url === 'string' && event.icon_url.startsWith('https://') ? event.icon_url : undefined});
+        track('ad_received', {placement:slot});
+      }, fail);
+    } catch { fail(); }
   }
+  if (Date.now() - (recentlyShown[slot] ?? 0) >= CARD_COOLDOWN) void load();
+  return dispose;
 }
 
-// ------------------------------------------------------------- native ad --
-
-export type NativeAdContent = {
-  responseId: string;
-  title?: string;
-  description?: string;
-  callToAction?: string;
-  iconUrl?: string;
-  imageUrl?: string;
-};
-
-let nativeAd: NativeAdContent | null = null;
-let nativeRequest: Promise<void> | null = null;
-let nativeAttempt = 0;
-let nativeTimer: ReturnType<typeof setTimeout> | null = null;
-let nativeWanted = false;
-let onNativeAd: ((ad: NativeAdContent | null) => void) | null = null;
-
-/** The app renders the creative itself, so it needs to be handed the content. */
-export function setNativeAdListener(listener: ((ad: NativeAdContent | null) => void) | null) {
-  onNativeAd = listener;
-  if (listener) listener(nativeAd);
-}
-
-function scheduleNativeRetry() {
-  const delay = RETRY_DELAYS_MS[nativeAttempt];
-  if (delay === undefined) return;
-  nativeAttempt += 1;
-  if (nativeTimer) clearTimeout(nativeTimer);
-  nativeTimer = setTimeout(() => {
-    nativeTimer = null;
-    if (nativeWanted) void loadNativeAd();
-  }, delay);
-}
-
-export function loadNativeAd(): Promise<void> {
-  ensureInitialised();
-  nativeWanted = true;
-  if (nativeAd || nativeRequest) return nativeRequest ?? Promise.resolve();
-
-  nativeRequest = Promise.resolve(TapsellPlus.requestNativeAd(NATIVE_ZONE_ID))
-    .then((responseId) => {
-      if (!nativeWanted) return; // Screen was left while the request was in flight.
-      TapsellPlus.showNativeAd(
-        responseId,
-        (event) => {
-          nativeAttempt = 0;
-          clearNote('native');
-          nativeAd = {
-            responseId,
-            title: event.title,
-            description: event.description,
-            callToAction: event.call_to_action_text,
-            iconUrl: event.icon_url,
-            imageUrl: event.portrait_static_image_url ?? event.landscape_static_image_url,
-          };
-          onNativeAd?.(nativeAd);
-        },
-        (event) => {
-          note('native', 'show', event);
-          nativeAd = null;
-          onNativeAd?.(null);
-          scheduleNativeRetry();
-        },
-      );
-    })
-    .catch((error: unknown) => {
-      nativeAd = null;
-      note('native', 'request', error);
-      scheduleNativeRetry();
-    })
-    .finally(() => {
-      nativeRequest = null;
-    });
-
-  return nativeRequest;
-}
-
-/** Stops retrying and drops the creative when the host screen goes away. */
-export function clearNativeAd() {
-  nativeWanted = false;
-  nativeAttempt = 0;
-  if (nativeTimer) {
-    clearTimeout(nativeTimer);
-    nativeTimer = null;
-  }
-  nativeAd = null;
-  onNativeAd?.(null);
-}
-
-/** Tapsell counts the click only if it is reported back. */
 export function reportNativeAdClick(responseId: string) {
+  const ad = current;
+  if (!active() || videoShowing || !ad || ad.id !== responseId || ad.clicked) return;
+  ad.clicked = true;
   try {
     TapsellPlus.nativeAdClicked(responseId);
-  } catch (error) {
-    note('native', 'click', error);
-  }
+    track('ad_cta', {placement:ad.slot});
+  } catch { stats.nativeAd.lastError = 'باز کردن تبلیغ ناموفق بود'; }
 }
 
-// ------------------------------------------------------------ diagnostics --
+let video: {id: string; at: number} | undefined;
+const status = stats.interstitial;
+const fresh = () => video && Date.now() - video.at < 10 * 60000;
+let lastAttempt = 0;
+export async function preloadExpenseInterstitial() {
+  if (!active() || videoShowing || status.requesting || fresh() || Date.now()-lastAttempt < 60000) return;
+  status.requesting = true;
+  status.ready = false;
+  lastAttempt = Date.now();
+  video = undefined;
+  try {
+    if (!videoAllowed(await timed(AsyncStorage.getItem(LAST_VIDEO)), Date.now()) || !active() || !initialize()) return;
+    track('ad_requested', {placement:'video'});
+    const id = await timed(TapsellPlus.requestInterstitialAd(zones.video));
+    if (!validId(id)) throw new Error('missing response');
+    video = {id, at:Date.now()};
+    status.ready = true;
+    status.lastError = undefined;
+    track('ad_received', {placement:'video'});
+  } catch {
+    status.lastError = 'ویدئو آماده نشد';
+    track('ad_failed', {placement:'video'});
+  } finally { status.requesting = false; }
+}
 
-/**
- * Surfaced on a hidden panel in the account screen: Google's Android tooling
- * cannot be installed here, so adb logcat is not available to read these from.
- */
-export function getAdDiagnostics(): AdDiagnostics {
-  return {
-    moduleLinked: Boolean(NativeModules.RNTapsellPlus),
-    interstitial: {
-      ready: Boolean(interstitialResponseId),
-      requesting: Boolean(interstitialRequest),
-      lastError: lastFailure.interstitial,
-    },
-    nativeAd: {
-      loaded: Boolean(nativeAd),
-      requesting: Boolean(nativeRequest),
-      lastError: lastFailure.native,
-    },
+export async function showExpenseInterstitial(stillEligible: () => boolean) {
+  if (videoShowing || !active() || !video || !fresh() || !stillEligible()) return false;
+  const {id} = video;
+  video = undefined;
+  status.ready = false;
+  videoShowing = true;
+  let closed = false;
+  let opened = false;
+  const close = (failed: boolean) => {
+    if (closed) return;
+    closed = true;
+    videoShowing = false;
+    if (failed) status.lastError = 'نمایش ویدئو ناموفق بود';
+    track(failed ? 'ad_failed' : 'ad_closed', {placement:'video'});
   };
+  try {
+    // Reserve before display. If storage is unavailable or navigation wins,
+    // skip the opportunity rather than interrupt a later task.
+    await timed(AsyncStorage.setItem(LAST_VIDEO, String(Date.now())));
+    if (!active() || !stillEligible()) { videoShowing = false; return false; }
+    TapsellPlus.showInterstitialAd(id, () => {
+      if (opened || closed) return;
+      opened = true;
+      track('ad_opened', {placement:'video'});
+    }, () => close(false), () => close(true));
+    return true;
+  } catch { close(true); return false; }
 }
-
-/** Clears the backoff and asks for both slots again, for a manual retry. */
 export function retryAds() {
-  interstitialAttempt = 0;
-  nativeAttempt = 0;
-  if (interstitialTimer) { clearTimeout(interstitialTimer); interstitialTimer = null; }
-  if (nativeTimer) { clearTimeout(nativeTimer); nativeTimer = null; }
+  // The account diagnostics must never create a native impression.
+  lastAttempt = 0;
   void preloadExpenseInterstitial();
-  if (nativeWanted) void loadNativeAd();
 }
