@@ -1,0 +1,56 @@
+name: DangoDong 55 Android test ads
+on:
+  push:
+    branches: [qa/tapsell-55]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          run_install: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build temporary x86_64 release with official Tapsell sample identifiers
+        env:
+          EXPO_PUBLIC_ANALYTICS_ENABLED: 'false'
+          CI: '1'
+        run: |
+          set -eu
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          python3 scripts/fixture55.py
+          pnpm exec expo prebuild --platform android --non-interactive
+          python3 scripts/harden-release-manifest.py
+          cd android
+          ./gradlew assembleRelease -PreactNativeArchitectures=x86_64 --console=plain > "$RUNNER_TEMP/build.log" || { tail -50 "$RUNNER_TEMP/build.log"; exit 1; }
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: bash scripts/test55.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-ads-only
+          path: evidence/*.png
+          retention-days: 2
