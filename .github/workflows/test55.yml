@@ -1,4 +1,4 @@
-name: DangoDong 55 publisher test video
+name: DangoDong 55 Android test ad frames
 on:
   push:
     branches: [qa/tapsell-55]
@@ -6,7 +6,6 @@ permissions:
   contents: read
 jobs:
   verify:
-    if: github.event.before == '081779af42b12e2e0279267f657592dd5402ceee' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 22
     steps:
@@ -24,7 +23,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Build temporary x86_64 release with publisher test video only
+      - name: Build temporary x86_64 release with official Tapsell sample identifiers
         env:
           EXPO_PUBLIC_ANALYTICS_ENABLED: 'false'
           CI: '1'
