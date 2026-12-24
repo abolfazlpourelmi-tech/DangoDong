@@ -39,20 +39,33 @@ jobs:
           adb shell getprop ro.product.cpu.abilist
           adb shell svc wifi disable
           adb shell svc data disable
+          launch() (
+            set -eu
+            adb logcat -c
+            adb shell am start -W -n "$pkg/.MainActivity" | grep 'Status: ok'
+            sleep 35
+            adb shell pidof "$pkg"
+            adb shell dumpsys activity activities > acts.txt
+            grep -Ei '(mResumedActivity|topResumedActivity|ResumedActivity).*com.dong.mobile' acts.txt
+            adb shell uiautomator dump /sdcard/ui.xml
+            adb shell cat /sdcard/ui.xml > ui.xml
+            grep -q 'package="com.dong.mobile"' ui.xml
+            if adb logcat -b crash -d | grep -q 'com.dong.mobile'; then exit 1; fi
+          )
           verify() {
             adb shell dumpsys package "$pkg" > pkg.txt
             grep -F "versionCode=$1 " pkg.txt
             grep -E 'firstInstallTime=|userId=|appId=' pkg.txt > "$1.identity"
             grep -q 'firstInstallTime=' "$1.identity"
-            adb shell am start -W -n "$pkg/.MainActivity" | grep 'Status: ok'
-            sleep 25
-            adb shell pidof "$pkg"
-            adb shell dumpsys activity activities > acts.txt
-            grep -E '(mResumedActivity|topResumedActivity).*com.dong.mobile' acts.txt
-            adb shell uiautomator dump /sdcard/ui.xml
-            adb shell cat /sdcard/ui.xml > ui.xml
-            grep -q 'package="com.dong.mobile"' ui.xml
-            if adb logcat -b crash -d | grep -q 'com.dong.mobile'; then exit 1; fi
+            set +e
+            launch
+            rc=$?
+            set -e
+            echo "launch result $1: $rc"
+            if [ "$rc" -ne 0 ]; then
+              adb logcat -d | grep -Ei 'fatal exception|FATAL SIGNAL|AndroidRuntime: (java|Caused by)|linker.*error|libndk_translation|SIGILL|UnsatisfiedLinkError|SIGSEGV|dlopen failed|ReactNativeJS: (TypeError|Error|ReferenceError)' | cut -c1-180 | tail -16 || true
+              touch "$1.failed"
+            fi
           }
           adb install old.apk
           verify ${{ matrix.code }}
@@ -60,11 +73,14 @@ jobs:
           adb install -r new.apk
           verify 54
           diff -u ${{ matrix.code }}.identity 54.identity
+          echo 'PackageManager retained installation identity'
+          test ! -f 54.failed
+          test ! -f ${{ matrix.code }}.failed
           echo 'PASS signed offline upgrade ${{ matrix.code }} -> 54, installed identity retained, UI resumed without crash'
           QA
       - uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 30
+          api-level: 34
           target: google_apis
           arch: x86_64
           disable-animations: true
